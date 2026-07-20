@@ -159,6 +159,31 @@ def test_promote_blocked_task_works(conn):
     assert kb.get_task(conn, tid).status == "ready"
 
 
+@pytest.mark.parametrize("gate_type", sorted(kb.VALID_GATE_TYPES))
+@pytest.mark.parametrize("force", [False, True])
+def test_promote_rejects_every_typed_gate_without_mutation(conn, gate_type, force):
+    tid = kb.create_task(
+        conn,
+        title="gated",
+        initial_status="blocked",
+    )
+    conn.execute(
+        "UPDATE tasks SET gate_type = ?, gate_payload = ? WHERE id = ?",
+        (gate_type, json.dumps({"owner": "gate"}), tid),
+    )
+    before_events = kb.list_events(conn, tid)
+
+    ok, err = kb.promote_task(conn, tid, actor="tester", force=force)
+
+    assert ok is False
+    assert err == f"task {tid} has active {gate_type!r} gate; resolve the gate before promotion"
+    task = kb.get_task(conn, tid)
+    assert task.status == "blocked"
+    assert task.gate_type == gate_type
+    assert task.gate_payload == {"owner": "gate"}
+    assert kb.list_events(conn, tid) == before_events
+
+
 # ---------------------------------------------------------------------------
 # CLI `_cmd_promote` — bulk via `--ids` (the issue's anti-respawn use case:
 # promote all children of a closed parent in one command).

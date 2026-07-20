@@ -527,6 +527,13 @@ def _handle_complete(args: dict, **kw) -> str:
             pass
     created_cards = args.get("created_cards")
     artifacts = args.get("artifacts")
+    artifact_generation = args.get("artifact_generation")
+    if artifact_generation is not None and (
+        isinstance(artifact_generation, bool)
+        or not isinstance(artifact_generation, int)
+        or artifact_generation < 0
+    ):
+        return tool_error("artifact_generation must be a non-negative integer")
     if created_cards is not None:
         if isinstance(created_cards, str):
             # Accept a single id as a string for convenience.
@@ -628,6 +635,7 @@ def _handle_complete(args: dict, **kw) -> str:
                     conn, tid,
                     result=result, summary=summary, metadata=metadata,
                     created_cards=created_cards,
+                    artifact_generation=artifact_generation,
                     expected_run_id=_worker_run_id(tid),
                 )
             except kb.HallucinatedCardsError as hall_err:
@@ -1261,6 +1269,15 @@ KANBAN_COMPLETE_SCHEMA = {
                     "``kanban_create`` call — do not invent or "
                     "remember ids from prose. Omit the field if you "
                     "did not create any cards."
+                ),
+            },
+            "artifact_generation": {
+                "type": "integer",
+                "minimum": 0,
+                "description": (
+                    "Optional immutable artifact generation produced by this run. "
+                    "Must be greater than the task's current generation; it is "
+                    "recorded atomically with completion and wakes matching waiters."
                 ),
             },
             "artifacts": {

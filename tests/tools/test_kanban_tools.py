@@ -311,6 +311,49 @@ def test_complete_happy_path(worker_env):
         conn.close()
 
 
+def test_complete_schema_and_handler_support_artifact_generation(worker_env):
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    prop = kt.KANBAN_COMPLETE_SCHEMA["parameters"]["properties"]["artifact_generation"]
+    assert prop["type"] == "integer"
+    assert prop["minimum"] == 0
+
+    out = kt._handle_complete({
+        "summary": "published immutable artifact generation",
+        "artifact_generation": 7,
+    })
+
+    assert json.loads(out)["ok"] is True
+    conn = kb.connect()
+    try:
+        assert kb.get_task(conn, worker_env).artifact_generation == 7
+        assert len([
+            event for event in kb.list_events(conn, worker_env)
+            if event.kind == "artifact_updated"
+        ]) == 1
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("value", [True, -1, "2"])
+def test_complete_handler_rejects_invalid_artifact_generation(worker_env, value):
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    out = kt._handle_complete({
+        "summary": "bad generation",
+        "artifact_generation": value,
+    })
+
+    assert "artifact_generation must be a non-negative integer" in json.loads(out)["error"]
+    conn = kb.connect()
+    try:
+        assert kb.get_task(conn, worker_env).status == "running"
+    finally:
+        conn.close()
+
+
 def test_complete_metadata_round_trips_through_show(worker_env):
     """Structured completion metadata should be visible to downstream agents."""
     from tools import kanban_tools as kt

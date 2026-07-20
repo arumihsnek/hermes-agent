@@ -103,6 +103,11 @@ def test_dependency_wait_derives_canonical_predicates_from_conditional_links(
                 {
                     "task_id": first,
                     "observed_event_id": 0,
+                    "observed_fingerprint": {
+                        "status": "ready",
+                        "outcome": None,
+                        "artifact_generation": None,
+                    },
                     "required_status": "done",
                     "required_outcomes": ["accept"],
                     "required_artifact_generation": None,
@@ -110,6 +115,11 @@ def test_dependency_wait_derives_canonical_predicates_from_conditional_links(
                 {
                     "task_id": second,
                     "observed_event_id": 0,
+                    "observed_fingerprint": {
+                        "status": "ready",
+                        "outcome": None,
+                        "artifact_generation": None,
+                    },
                     "required_status": "done",
                     "required_outcomes": [],
                     "required_artifact_generation": 2,
@@ -185,6 +195,37 @@ def test_100_real_dispatch_ticks_do_not_poll_or_spawn_unchanged_wait(
         assert kb.get_task(conn, child).status == "blocked"
 
 
+def test_irrelevant_upstream_event_does_not_change_wait_fingerprint(
+    kanban_home: Path,
+) -> None:
+    with kb.connect_closing() as conn:
+        parent = kb.create_task(conn, title="review")
+        child = _running(conn, "integrate")
+        kb.block_task(
+            conn,
+            child,
+            reason="waiting for ACCEPT",
+            kind="dependency",
+            wait_for=[_wait_entry(parent, required_outcomes=["accept"])],
+        )
+        waiting = kb.get_task(conn, child)
+        assert waiting is not None
+        assert waiting.gate_payload is not None
+        before = waiting.gate_payload["wait_for"][0]
+
+        kb.add_comment(conn, parent, "operator", "still investigating")
+        waiting = kb.get_task(conn, child)
+        assert waiting is not None
+        assert waiting.gate_payload is not None
+        after = waiting.gate_payload["wait_for"][0]
+
+        assert after == before
+        assert waiting.status == "blocked"
+        assert not [
+            event for event in kb.list_events(conn, child) if event.kind == "dependency_woke"
+        ]
+
+
 def test_historical_needs_changes_then_new_accept_generation_wakes_once(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -245,6 +286,35 @@ def test_artifact_generation_event_wakes_waiter(kanban_home: Path) -> None:
         assert [e.payload["artifact_generation"] for e in artifact_events] == [1, 2]
 
 
+def test_duplicate_artifact_generation_does_not_emit_or_wake(
+    kanban_home: Path,
+) -> None:
+    with kb.connect_closing() as conn:
+        parent = kb.create_task(conn, title="artifact producer")
+        assert kb.record_artifact_generation(conn, parent, 2)
+        child = _running(conn, "artifact consumer")
+        kb.block_task(
+            conn,
+            child,
+            reason="need artifact generation 2 to change",
+            kind="dependency",
+            wait_for=[_wait_entry(parent, required_artifact_generation=2)],
+        )
+        before_events = [
+            e for e in kb.list_events(conn, parent) if e.kind == "artifact_updated"
+        ]
+
+        assert not kb.record_artifact_generation(conn, parent, 2)
+
+        assert kb.get_task(conn, child).status == "blocked"
+        assert [
+            e for e in kb.list_events(conn, parent) if e.kind == "artifact_updated"
+        ] == before_events
+        assert not [
+            e for e in kb.list_events(conn, child) if e.kind == "dependency_woke"
+        ]
+
+
 def test_outcome_change_event_wakes_waiter(kanban_home: Path) -> None:
     with kb.connect_closing() as conn:
         parent = _running(conn, "review outcome")
@@ -264,6 +334,49 @@ def test_outcome_change_event_wakes_waiter(kanban_home: Path) -> None:
         assert len(changed) == 1
         assert changed[0].payload == {"outcome": "accept"}
 
+
+def test_artifact_change_does_not_wake_outcome_only_waiter(kanban_home: Path) -> None:
+    with kb.connect_closing() as conn:
+        parent = _running(conn, "review outcome")
+        child = _running(conn, "outcome consumer")
+        kb.complete_task(conn, parent, outcome="accept")
+        kb.block_task(
+            conn,
+            child,
+            reason="need a revised ACCEPT outcome",
+            kind="dependency",
+            wait_for=[_wait_entry(parent, required_outcomes=["accept"])],
+        )
+
+        assert kb.record_artifact_generation(conn, parent, 1)
+
+        assert kb.get_task(conn, child).status == "blocked"
+        assert not [
+            event for event in kb.list_events(conn, child) if event.kind == "dependency_woke"
+        ]
+
+
+def test_outcome_change_does_not_wake_artifact_only_waiter(kanban_home: Path) -> None:
+    with kb.connect_closing() as conn:
+        parent = _running(conn, "artifact producer")
+        child = _running(conn, "artifact consumer")
+        assert kb.complete_task(conn, parent)
+        assert kb.record_artifact_generation(conn, parent, 2)
+        kb.block_task(
+            conn,
+            child,
+            reason="need a new generation 2 artifact",
+            kind="dependency",
+            wait_for=[_wait_entry(parent, required_artifact_generation=2)],
+        )
+
+        assert kb.record_task_outcome(conn, parent, "accept")
+
+        task = kb.get_task(conn, child)
+        assert task is not None and task.status == "blocked"
+        assert not [
+            event for event in kb.list_events(conn, child) if event.kind == "dependency_woke"
+        ]
 
 
 def test_parent_event_and_waiter_wake_roll_back_together(

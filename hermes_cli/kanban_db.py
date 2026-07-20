@@ -1208,10 +1208,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- larger boards.
     session_id           TEXT,
     -- Typed block reason set by ``block_task`` (one of VALID_BLOCK_KINDS, or
-    -- NULL for legacy/un-typed blocks). Drives routing: ``dependency`` never
-    -- sits in ``blocked`` (goes to ``todo`` for parent-gating); the others go
-    -- to ``blocked`` for a human. Preserved across unblock so a re-block for
-    -- the SAME kind can be recognised as a loop.
+    -- NULL for legacy/un-typed blocks). ``dependency`` remains in ``blocked``
+    -- behind a structured event-driven gate; human/capability blocks also stay
+    -- blocked until explicitly resolved. Preserved across unblock so a re-block
+    -- for the SAME kind can be recognised as a loop.
     block_kind           TEXT,
     -- Unblock-loop counter. Incremented each time a task is re-blocked for the
     -- same truly-blocked reason after having been unblocked. When it reaches
@@ -1233,6 +1233,15 @@ CREATE TABLE IF NOT EXISTS task_links (
     required_outcomes TEXT,
     required_artifact_generation INTEGER,
     PRIMARY KEY (parent_id, child_id)
+);
+
+-- Normalized reverse routing for event-driven dependency gates. An upstream
+-- semantic write uses this table (plus structural task_links) to find only the
+-- blocked waiters that can possibly be affected.
+CREATE TABLE IF NOT EXISTS dependency_wait_watchers (
+    upstream_task_id TEXT NOT NULL,
+    waiter_task_id   TEXT NOT NULL,
+    PRIMARY KEY (upstream_task_id, waiter_task_id)
 );
 
 CREATE TABLE IF NOT EXISTS task_comments (
@@ -1318,6 +1327,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_assignee_status ON tasks(assignee, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_status          ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_links_child           ON task_links(child_id);
 CREATE INDEX IF NOT EXISTS idx_links_parent          ON task_links(parent_id);
+CREATE INDEX IF NOT EXISTS idx_dependency_waiter     ON dependency_wait_watchers(waiter_task_id);
 CREATE INDEX IF NOT EXISTS idx_comments_task         ON task_comments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_task           ON task_events(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, started_at);
@@ -2076,6 +2086,21 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)"
     )
+    # Direct callers of this additive migrator may provide a pared-down legacy
+    # schema without first executing SCHEMA_SQL. Create the normalized reverse
+    # routing table here as well so migration/backfill is independently
+    # idempotent and safe in that supported path.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS dependency_wait_watchers ("
+        "upstream_task_id TEXT NOT NULL, "
+        "waiter_task_id TEXT NOT NULL, "
+        "PRIMARY KEY (upstream_task_id, waiter_task_id))"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_dependency_waiter "
+        "ON dependency_wait_watchers(waiter_task_id)"
+    )
+    _backfill_dependency_wait_watchers(conn)
 
     # task_events gained a run_id column; back-fill it as NULL for
     # historical events (they predate runs and can't be attributed).
@@ -2513,6 +2538,10 @@ def create_task(
     gate_type = _normalize_gate_type(gate_type, allow_none=True)
     if gate_payload is not None and not isinstance(gate_payload, dict):
         raise ValueError("gate_payload must be an object")
+    if gate_type == "dependency":
+        if initial_status != "blocked":
+            raise ValueError("dependency gates must be created with initial_status='blocked'")
+        gate_payload = _validate_persisted_dependency_wait_payload(conn, gate_payload)
     if not title or not title.strip():
         raise ValueError("title is required")
     if initial_status not in VALID_INITIAL_STATUSES:
@@ -2745,6 +2774,8 @@ def create_task(
                         json.dumps(gate_payload) if gate_payload is not None else None,
                     ),
                 )
+                if gate_type == "dependency":
+                    _replace_dependency_wait_watchers(conn, task_id, gate_payload)
                 for pid in parents:
                     conn.execute(
                         "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
@@ -3172,13 +3203,16 @@ def _all_dependencies_satisfied(conn: sqlite3.Connection, child_id: str) -> bool
     return all(_dependency_row_is_satisfied(row) for row in _dependency_rows(conn, child_id))
 
 
-_DEPENDENCY_RELEVANT_EVENTS = ("completed", "artifact_updated", "outcome_changed")
+_DEPENDENCY_RELEVANT_EVENTS = (
+    "completed", "archived", "artifact_updated", "outcome_changed",
+)
 
 
 def _latest_dependency_event_id(conn: sqlite3.Connection, task_id: str) -> int:
     row = conn.execute(
         "SELECT COALESCE(MAX(id), 0) AS revision FROM task_events "
-        "WHERE task_id = ? AND kind IN ('completed', 'artifact_updated', 'outcome_changed')",
+        "WHERE task_id = ? "
+        "AND kind IN ('completed', 'archived', 'artifact_updated', 'outcome_changed')",
         (task_id,),
     ).fetchone()
     return int(row["revision"] or 0)
@@ -3204,7 +3238,11 @@ def _normalize_dependency_wait_entry(
     if not isinstance(task_id, str) or not task_id.strip():
         raise ValueError("dependency wait_for entry task_id is required")
     task_id = task_id.strip()
-    if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+    watched = conn.execute(
+        "SELECT status, outcome, artifact_generation FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if watched is None:
         raise ValueError(f"unknown watched dependency task: {task_id}")
     status, outcomes, generation = _normalize_link_predicates(
         entry.get("required_status"),
@@ -3216,6 +3254,11 @@ def _normalize_dependency_wait_entry(
     normalized = {
         "task_id": task_id,
         "observed_event_id": _latest_dependency_event_id(conn, task_id),
+        "observed_fingerprint": {
+            "status": watched["status"],
+            "outcome": watched["outcome"],
+            "artifact_generation": watched["artifact_generation"],
+        },
         "required_status": status,
         "required_outcomes": outcomes,
         "required_artifact_generation": generation,
@@ -3267,54 +3310,180 @@ def _dependency_wait_payload(
     return {"wait_for": normalized}
 
 
-def _dependency_wait_matches(conn: sqlite3.Connection, payload: Any) -> bool:
-    if not isinstance(payload, dict) or not isinstance(payload.get("wait_for"), list):
-        return False
+_DEPENDENCY_WAIT_FIELDS = {
+    "task_id",
+    "observed_event_id",
+    "observed_fingerprint",
+    "required_status",
+    "required_outcomes",
+    "required_artifact_generation",
+}
+
+
+def _validate_persisted_dependency_wait_payload(
+    conn: sqlite3.Connection, payload: Any,
+) -> dict[str, Any]:
+    """Return a canonical persisted dependency gate or raise ``ValueError``."""
+    if not isinstance(payload, dict) or set(payload) != {"wait_for"}:
+        raise ValueError("dependency gate payload must contain exactly wait_for")
     waits = payload["wait_for"]
-    if not waits:
-        return False
+    if not isinstance(waits, list) or not waits:
+        raise ValueError("dependency gate wait_for must be a non-empty list")
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for wait in waits:
+        if not isinstance(wait, dict) or set(wait) != _DEPENDENCY_WAIT_FIELDS:
+            actual_fields = sorted(wait) if isinstance(wait, dict) else type(wait).__name__
+            raise ValueError(
+                "dependency gate entries must use the exact canonical fields; "
+                f"got {actual_fields!r}, expected {sorted(_DEPENDENCY_WAIT_FIELDS)!r}"
+            )
+        task_id = wait["task_id"]
+        if not isinstance(task_id, str) or not task_id.strip() or task_id != task_id.strip():
+            raise ValueError("dependency gate task_id must be a canonical task id")
+        if task_id in seen:
+            raise ValueError("dependency gate task ids must be unique")
+        if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+            raise ValueError(f"unknown watched dependency task: {task_id}")
+        observed = wait["observed_event_id"]
+        if isinstance(observed, bool) or not isinstance(observed, int) or observed < 0:
+            raise ValueError("observed_event_id must be a non-negative integer")
+        fingerprint = wait["observed_fingerprint"]
+        if not isinstance(fingerprint, dict) or set(fingerprint) != {
+            "status", "outcome", "artifact_generation",
+        }:
+            raise ValueError("observed_fingerprint must use the exact canonical fields")
+        if fingerprint["status"] not in VALID_STATUSES:
+            raise ValueError("observed fingerprint status is invalid")
+        if (
+            fingerprint["outcome"] is not None
+            and fingerprint["outcome"] not in VALID_TASK_OUTCOMES
+        ):
+            raise ValueError("observed fingerprint outcome is invalid")
+        observed_generation = fingerprint["artifact_generation"]
+        if observed_generation is not None and (
+            isinstance(observed_generation, bool)
+            or not isinstance(observed_generation, int)
+            or observed_generation < 0
+        ):
+            raise ValueError("observed fingerprint artifact generation is invalid")
+        outcomes = wait["required_outcomes"]
+        if not isinstance(outcomes, list):
+            raise ValueError("required_outcomes must be a canonical list")
+        status, canonical_outcomes, generation = _normalize_link_predicates(
+            wait["required_status"], outcomes, wait["required_artifact_generation"]
+        )
+        if (
+            status != wait["required_status"]
+            or canonical_outcomes != outcomes
+            or generation != wait["required_artifact_generation"]
+        ):
+            raise ValueError("dependency gate predicates are not canonical")
+        if status is None and not outcomes and generation is None:
+            raise ValueError("dependency gate entries require at least one predicate")
+        seen.add(task_id)
+        normalized.append(dict(wait))
+    return {"wait_for": normalized}
+
+
+def _load_dependency_wait_payload(
+    conn: sqlite3.Connection, waiter_id: str, raw_payload: Any,
+) -> dict[str, Any]:
+    try:
+        payload = json.loads(raw_payload or "null")
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError(f"dependency gate {waiter_id} contains invalid JSON") from exc
+    return _validate_persisted_dependency_wait_payload(conn, payload)
+
+
+def _replace_dependency_wait_watchers(
+    conn: sqlite3.Connection, waiter_id: str, payload: dict[str, Any],
+) -> None:
+    canonical = _validate_persisted_dependency_wait_payload(conn, payload)
+    conn.execute(
+        "DELETE FROM dependency_wait_watchers WHERE waiter_task_id = ?", (waiter_id,)
+    )
+    conn.executemany(
+        "INSERT INTO dependency_wait_watchers (upstream_task_id, waiter_task_id) "
+        "VALUES (?, ?)",
+        [(wait["task_id"], waiter_id) for wait in canonical["wait_for"]],
+    )
+
+
+def _backfill_dependency_wait_watchers(conn: sqlite3.Connection) -> None:
+    """Idempotently rebuild reverse routes for canonical legacy gates."""
+    conn.execute("DELETE FROM dependency_wait_watchers")
+    task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
+    if not {"id", "status", "gate_type", "gate_payload"} <= task_columns:
+        # Pared-down schemas used by direct additive-migration callers may not
+        # yet model workflow gates at all. There is nothing to backfill.
+        return
+    rows = conn.execute(
+        "SELECT id, gate_payload FROM tasks "
+        "WHERE status = 'blocked' AND gate_type = 'dependency' ORDER BY id"
+    ).fetchall()
+    for row in rows:
+        try:
+            payload = _load_dependency_wait_payload(conn, row["id"], row["gate_payload"])
+            _replace_dependency_wait_watchers(conn, row["id"], payload)
+        except ValueError:
+            # Malformed historical gates deliberately remain blocked and unindexed.
+            continue
+
+
+def _dependency_wait_matches(conn: sqlite3.Connection, payload: dict[str, Any]) -> bool:
+    waits = payload["wait_for"]
     observed_change = False
     for wait in waits:
-        if not isinstance(wait, dict):
-            return False
         watched = conn.execute(
             "SELECT status, outcome, artifact_generation FROM tasks WHERE id = ?",
-            (wait.get("task_id"),),
+            (wait["task_id"],),
         ).fetchone()
         if watched is None:
             return False
-        required_status = wait.get("required_status")
+        required_status = wait["required_status"]
         if required_status is not None and watched["status"] != required_status:
             return False
-        outcomes = wait.get("required_outcomes") or []
+        outcomes = wait["required_outcomes"]
         if outcomes and watched["outcome"] not in outcomes:
             return False
-        generation = wait.get("required_artifact_generation")
+        generation = wait["required_artifact_generation"]
         if generation is not None and watched["artifact_generation"] != generation:
             return False
-        latest = _latest_dependency_event_id(conn, wait["task_id"])
-        observed_change = observed_change or latest > int(wait.get("observed_event_id") or 0)
+        fingerprint = wait["observed_fingerprint"]
+        relevant_change = (
+            required_status is not None
+            and watched["status"] != fingerprint["status"]
+        ) or (
+            bool(outcomes)
+            and watched["outcome"] != fingerprint["outcome"]
+        ) or (
+            generation is not None
+            and watched["artifact_generation"] != fingerprint["artifact_generation"]
+        )
+        observed_change = observed_change or relevant_change
     return observed_change
 
 
 def _wake_dependency_waiters_for_task(
     conn: sqlite3.Connection, upstream_task_id: str,
 ) -> int:
-    """Wake matching dependency gates inside the caller's write transaction."""
+    """Wake indexed dependency gates inside the caller's write transaction."""
     woke = 0
     rows = conn.execute(
-        "SELECT id, gate_payload FROM tasks "
-        "WHERE status = 'blocked' AND gate_type = 'dependency'"
+        "SELECT t.id, t.gate_payload FROM tasks t JOIN ("
+        "SELECT waiter_task_id AS id FROM dependency_wait_watchers "
+        "WHERE upstream_task_id = ? UNION "
+        "SELECT child_id AS id FROM task_links WHERE parent_id = ?"
+        ") candidates ON candidates.id = t.id "
+        "WHERE t.status = 'blocked' AND t.gate_type = 'dependency' ORDER BY t.id",
+        (upstream_task_id, upstream_task_id),
     ).fetchall()
     for row in rows:
         try:
-            payload = json.loads(row["gate_payload"] or "null")
-        except (TypeError, ValueError, json.JSONDecodeError):
-            continue
-        waits = payload.get("wait_for") if isinstance(payload, dict) else None
-        if not isinstance(waits, list) or upstream_task_id not in {
-            wait.get("task_id") for wait in waits if isinstance(wait, dict)
-        }:
+            payload = _load_dependency_wait_payload(conn, row["id"], row["gate_payload"])
+        except ValueError:
+            # One corrupt waiter must never roll back the valid upstream write.
             continue
         if not _dependency_wait_matches(conn, payload):
             continue
@@ -3328,6 +3497,10 @@ def _wake_dependency_waiters_for_task(
             (task_id,),
         )
         if cur.rowcount:
+            conn.execute(
+                "DELETE FROM dependency_wait_watchers WHERE waiter_task_id = ?",
+                (task_id,),
+            )
             _append_event(
                 conn, task_id, "dependency_woke",
                 {"upstream_task_id": upstream_task_id},
@@ -4490,6 +4663,7 @@ def complete_task(
     summary: Optional[str] = None,
     metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None,
+    artifact_generation: Optional[int] = None,
     expected_run_id: Optional[int] = None,
 ) -> bool:
     """Transition ``running|ready -> done`` and record ``result``.
@@ -4521,6 +4695,12 @@ def complete_task(
     and never blocks.
     """
     outcome = _normalize_task_outcome(outcome, allow_none=True)
+    if artifact_generation is not None and (
+        isinstance(artifact_generation, bool)
+        or not isinstance(artifact_generation, int)
+        or artifact_generation < 0
+    ):
+        raise ValueError("artifact_generation must be a non-negative integer")
     now = int(time.time())
 
     # Gate: verify created_cards BEFORE the main write txn. A rejected
@@ -4551,6 +4731,17 @@ def complete_task(
         verified_cards = []
 
     with write_txn(conn):
+        if artifact_generation is not None:
+            artifact_row = conn.execute(
+                "SELECT artifact_generation FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if artifact_row is not None:
+                current_generation = artifact_row["artifact_generation"]
+                if current_generation is not None and artifact_generation <= current_generation:
+                    raise ValueError(
+                        "artifact_generation must be greater than current generation "
+                        f"{current_generation}"
+                    )
         if expected_run_id is None:
             cur = conn.execute(
                 """
@@ -4565,11 +4756,13 @@ def complete_task(
                        block_kind   = NULL,
                        block_recurrences = 0,
                        gate_type    = NULL,
-                       gate_payload = NULL
+                       gate_payload = NULL,
+                       artifact_generation = CASE
+                           WHEN ? IS NULL THEN artifact_generation ELSE ? END
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'blocked')
                 """,
-                (result, outcome, now, task_id),
+                (result, outcome, now, artifact_generation, artifact_generation, task_id),
             )
         else:
             cur = conn.execute(
@@ -4585,15 +4778,28 @@ def complete_task(
                        block_kind   = NULL,
                        block_recurrences = 0,
                        gate_type    = NULL,
-                       gate_payload = NULL
+                       gate_payload = NULL,
+                       artifact_generation = CASE
+                           WHEN ? IS NULL THEN artifact_generation ELSE ? END
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'blocked')
                    AND current_run_id = ?
                 """,
-                (result, outcome, now, task_id, int(expected_run_id)),
+                (
+                    result, outcome, now, artifact_generation, artifact_generation,
+                    task_id, int(expected_run_id),
+                ),
             )
         if cur.rowcount != 1:
             return False
+        conn.execute(
+            "DELETE FROM dependency_wait_watchers WHERE waiter_task_id = ?", (task_id,)
+        )
+        if artifact_generation is not None:
+            _append_event(
+                conn, task_id, "artifact_updated",
+                {"artifact_generation": artifact_generation},
+            )
         run_id = _end_run(
             conn, task_id,
             outcome="completed", status="done",
@@ -4699,8 +4905,9 @@ def record_artifact_generation(
         raise ValueError("artifact_generation must be a non-negative integer")
     with write_txn(conn):
         cur = conn.execute(
-            "UPDATE tasks SET artifact_generation = ? WHERE id = ?",
-            (artifact_generation, task_id),
+            "UPDATE tasks SET artifact_generation = ? "
+            "WHERE id = ? AND (artifact_generation IS NULL OR artifact_generation < ?)",
+            (artifact_generation, task_id, artifact_generation),
         )
         if cur.rowcount != 1:
             return False
@@ -5337,6 +5544,8 @@ def block_task(
             )
             if cur.rowcount != 1:
                 return False
+            assert wait_payload is not None
+            _replace_dependency_wait_watchers(conn, task_id, wait_payload)
             run_id = _end_run(
                 conn, task_id,
                 outcome="blocked", status="blocked",
@@ -5526,7 +5735,7 @@ def promote_task(
     promotion would succeed without mutating state.
     """
     row = conn.execute(
-        "SELECT status FROM tasks WHERE id = ?", (task_id,)
+        "SELECT status, gate_type FROM tasks WHERE id = ?", (task_id,)
     ).fetchone()
     if row is None:
         return False, f"task {task_id} not found"
@@ -5536,6 +5745,12 @@ def promote_task(
         return False, (
             f"task {task_id} is {cur_status!r}; promote only applies to "
             f"'todo' or 'blocked'"
+        )
+
+    if row["gate_type"] is not None:
+        return False, (
+            f"task {task_id} has active {row['gate_type']!r} gate; "
+            "resolve the gate before promotion"
         )
 
     if not force:
@@ -5556,7 +5771,7 @@ def promote_task(
     with write_txn(conn):
         upd = conn.execute(
             "UPDATE tasks SET status = 'ready' "
-            "WHERE id = ? AND status IN ('todo', 'blocked')",
+            "WHERE id = ? AND status IN ('todo', 'blocked') AND gate_type IS NULL",
             (task_id,),
         )
         if upd.rowcount != 1:
@@ -5583,6 +5798,13 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
     """
     now = int(time.time())
     with write_txn(conn):
+        gate = conn.execute(
+            "SELECT gate_type FROM tasks "
+            "WHERE id = ? AND status IN ('blocked', 'scheduled')",
+            (task_id,),
+        ).fetchone()
+        if gate and gate["gate_type"] == "dependency":
+            return False
         stale = conn.execute(
             "SELECT current_run_id FROM tasks WHERE id = ? AND status IN ('blocked', 'scheduled')",
             (task_id,),
@@ -5627,6 +5849,9 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
+        conn.execute(
+            "DELETE FROM dependency_wait_watchers WHERE waiter_task_id = ?", (task_id,)
+        )
         _append_event(
             conn, task_id, "unblocked",
             {"status": new_status} if new_status != "ready" else None,
@@ -5967,6 +6192,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str) -> bool:
             summary="task archived with run still active",
         )
         _append_event(conn, task_id, "archived", None, run_id=run_id)
+        _wake_dependency_waiters_for_task(conn, task_id)
     # ``archived`` parents no longer block children, same as ``done``.
     # Promote newly-unblocked dependents immediately instead of waiting
     # for a later dispatcher tick.
@@ -5992,6 +6218,11 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
             "DELETE FROM task_links WHERE parent_id = ? OR child_id = ?",
             (task_id, task_id),
         )
+        conn.execute(
+            "DELETE FROM dependency_wait_watchers "
+            "WHERE upstream_task_id = ? OR waiter_task_id = ?",
+            (task_id, task_id),
+        )
         conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
@@ -6015,6 +6246,11 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
         if cur.rowcount != 1:
             return False
         conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
+        conn.execute(
+            "DELETE FROM dependency_wait_watchers "
+            "WHERE upstream_task_id = ? OR waiter_task_id = ?",
+            (task_id, task_id),
+        )
         conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
