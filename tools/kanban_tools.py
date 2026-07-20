@@ -718,12 +718,7 @@ def _handle_block(args: dict, **kw) -> str:
                 reason=reason,
                 kind=kind,
                 expected_run_id=_worker_run_id(tid),
-                wait_on_task_id=args.get("wait_on_task_id"),
-                wait_on_event_id=args.get("wait_on_event_id"),
-                wait_on_revision=args.get("wait_on_revision"),
-                required_status=args.get("required_status"),
-                required_outcomes=args.get("required_outcomes"),
-                required_artifact_generation=args.get("required_artifact_generation"),
+                wait_for=args.get("wait_for"),
             )
             if not ok:
                 return tool_error(
@@ -1298,8 +1293,8 @@ KANBAN_BLOCK_SCHEMA = {
     "description": (
         "Stop work on this task and route it according to WHY you're stuck. "
         "Set ``kind`` to say which: 'dependency' (waiting on another task — "
-        "goes to todo and auto-resumes when that task finishes, no human "
-        "needed), 'needs_input' (you need a human decision/answer), "
+        "requires ``wait_for``, stays blocked, and wakes atomically when the "
+        "full upstream predicate matches), 'needs_input' (you need a human decision/answer), "
         "'capability' (a hard wall: no access, missing credentials, an action "
         "no agent can do), or 'transient' (a flaky failure that may clear). "
         "``reason`` is shown to the human on the board. If a task keeps "
@@ -1326,36 +1321,49 @@ KANBAN_BLOCK_SCHEMA = {
                 "type": "string",
                 "enum": ["dependency", "needs_input", "capability", "transient"],
                 "description": (
-                    "Why you're blocked. 'dependency' waits in todo and "
-                    "resumes automatically; the others surface to a human. "
+                    "Why you're blocked. 'dependency' is an event-driven "
+                    "structured gate; the others surface to a human. "
                     "Omit only if none apply."
                 ),
             },
-            "wait_on_task_id": {
-                "type": "string",
-                "description": "Watched upstream task id; required for dependency waits.",
-            },
-            "wait_on_event_id": {
-                "type": "integer",
-                "description": "Upstream event revision already observed by this wait.",
-            },
-            "wait_on_revision": {
-                "type": "integer",
-                "description": "Optional upstream artifact/revision fingerprint.",
-            },
-            "required_status": {
-                "type": "string",
-                "description": "Required upstream status, normally 'done'.",
-            },
-            "required_outcomes": {
+            "wait_for": {
                 "type": "array",
-                "items": {"type": "string"},
-                "description": "Accepted upstream semantic outcomes.",
-            },
-            "required_artifact_generation": {
-                "type": "integer",
-                "minimum": 0,
-                "description": "Required upstream artifact generation.",
+                "minItems": 1,
+                "description": (
+                    "Structured dependency predicates. Omit only when this task "
+                    "already has unambiguous conditional task links."
+                ),
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "Watched upstream task id.",
+                        },
+                        "required_status": {
+                            "type": "string",
+                            "description": "Required upstream status.",
+                        },
+                        "required_outcomes": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string"},
+                            "description": "Accepted upstream semantic outcomes.",
+                        },
+                        "required_artifact_generation": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Required upstream artifact generation.",
+                        },
+                        "wait_on_revision": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Minimum upstream event revision required to wake.",
+                        },
+                    },
+                    "required": ["task_id"],
+                },
             },
             "board": _board_schema_prop(),
         },

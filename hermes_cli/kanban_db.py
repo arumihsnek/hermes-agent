@@ -128,11 +128,9 @@ VALID_GATE_TYPES = frozenset(
 # instead of all landing in one undifferentiated ``blocked`` bucket that a cron
 # unblocks → worker re-blocks → cron unblocks … forever.
 #
-#   * ``dependency``   — can't proceed until another task finishes. Routed to
-#                        ``todo`` (NOT ``blocked``) so the existing
-#                        parent-gating / ``recompute_ready`` machinery promotes
-#                        it automatically once parents are done. No human, no
-#                        cron, no retry storm.
+#   * ``dependency``   — can't proceed until a structured upstream predicate
+#                        changes. Remains ``blocked`` and is woken atomically by
+#                        the matching completion/outcome/artifact event.
 #   * ``needs_input``  — needs a human decision/answer it cannot derive.
 #   * ``capability``   — hit a hard wall (no access, missing creds, an action no
 #                        AI agent can perform). Genuinely human-only.
@@ -3174,43 +3172,168 @@ def _all_dependencies_satisfied(conn: sqlite3.Connection, child_id: str) -> bool
     return all(_dependency_row_is_satisfied(row) for row in _dependency_rows(conn, child_id))
 
 
-def _dependency_wait_is_wakeable(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Return whether a persisted dependency wait observed a new predicate."""
+_DEPENDENCY_RELEVANT_EVENTS = ("completed", "artifact_updated", "outcome_changed")
+
+
+def _latest_dependency_event_id(conn: sqlite3.Connection, task_id: str) -> int:
     row = conn.execute(
-        "SELECT gate_payload FROM tasks WHERE id = ? AND gate_type = 'dependency'",
-        (task_id,),
-    ).fetchone()
-    if not row or not row["gate_payload"]:
-        return True
-    try:
-        payload = json.loads(row["gate_payload"])
-    except (TypeError, ValueError):
-        return False
-    if not isinstance(payload, dict):
-        return False
-    watched_id = payload.get("wait_on_task_id")
-    if not isinstance(watched_id, str) or not watched_id:
-        return False
-    watched = conn.execute(
-        "SELECT status, outcome, artifact_generation FROM tasks WHERE id = ?",
-        (watched_id,),
-    ).fetchone()
-    if watched is None:
-        return False
-    if payload.get("required_status") and watched["status"] != payload["required_status"]:
-        return False
-    outcomes = payload.get("required_outcomes") or []
-    if outcomes and watched["outcome"] not in outcomes:
-        return False
-    generation = payload.get("required_artifact_generation")
-    if generation is not None and watched["artifact_generation"] != generation:
-        return False
-    latest = conn.execute(
         "SELECT COALESCE(MAX(id), 0) AS revision FROM task_events "
         "WHERE task_id = ? AND kind IN ('completed', 'artifact_updated', 'outcome_changed')",
-        (watched_id,),
-    ).fetchone()["revision"]
-    return int(latest) > int(payload.get("wait_on_event_id") or 0)
+        (task_id,),
+    ).fetchone()
+    return int(row["revision"] or 0)
+
+
+def _normalize_dependency_wait_entry(
+    conn: sqlite3.Connection, entry: Any,
+) -> dict[str, Any]:
+    if not isinstance(entry, dict):
+        raise ValueError("dependency wait_for entries must be structured predicates")
+    allowed_fields = {
+        "task_id",
+        "required_status",
+        "required_outcomes",
+        "required_artifact_generation",
+    }
+    unknown_fields = sorted(set(entry) - allowed_fields)
+    if unknown_fields:
+        raise ValueError(
+            "unknown dependency wait_for fields: " + ", ".join(unknown_fields)
+        )
+    task_id = entry.get("task_id")
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("dependency wait_for entry task_id is required")
+    task_id = task_id.strip()
+    if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+        raise ValueError(f"unknown watched dependency task: {task_id}")
+    status, outcomes, generation = _normalize_link_predicates(
+        entry.get("required_status"),
+        entry.get("required_outcomes"),
+        entry.get("required_artifact_generation"),
+    )
+    if status is None and not outcomes and generation is None:
+        raise ValueError("dependency wait_for entries require a structured watched predicate")
+    normalized = {
+        "task_id": task_id,
+        "observed_event_id": _latest_dependency_event_id(conn, task_id),
+        "required_status": status,
+        "required_outcomes": outcomes,
+        "required_artifact_generation": generation,
+    }
+    return normalized
+
+
+def _dependency_wait_payload(
+    conn: sqlite3.Connection,
+    task_id: str,
+    wait_for: Optional[Iterable[dict[str, Any]]],
+) -> dict[str, Any]:
+    if wait_for is None:
+        rows = conn.execute(
+            "SELECT parent_id, required_status, required_outcomes, "
+            "required_artifact_generation FROM task_links "
+            "WHERE child_id = ? AND (required_status IS NOT NULL "
+            "OR required_outcomes IS NOT NULL "
+            "OR required_artifact_generation IS NOT NULL) ORDER BY parent_id",
+            (task_id,),
+        ).fetchall()
+        entries: list[dict[str, Any]] = []
+        for row in rows:
+            status, outcomes, generation = _normalize_stored_link_predicates(row)
+            entries.append(
+                {
+                    "task_id": row["parent_id"],
+                    "required_status": status,
+                    "required_outcomes": outcomes,
+                    "required_artifact_generation": generation,
+                }
+            )
+        if not entries:
+            raise ValueError(
+                "dependency waits require a structured watched predicate or "
+                "conditional task_links"
+            )
+    else:
+        if isinstance(wait_for, (str, bytes, dict)):
+            raise ValueError("dependency wait_for must be a non-empty list")
+        entries = list(wait_for)
+        if not entries:
+            raise ValueError("dependency wait_for must be a non-empty list")
+
+    normalized = [_normalize_dependency_wait_entry(conn, entry) for entry in entries]
+    task_ids = [entry["task_id"] for entry in normalized]
+    if len(task_ids) != len(set(task_ids)):
+        raise ValueError("dependency wait_for contains duplicate task ids")
+    return {"wait_for": normalized}
+
+
+def _dependency_wait_matches(conn: sqlite3.Connection, payload: Any) -> bool:
+    if not isinstance(payload, dict) or not isinstance(payload.get("wait_for"), list):
+        return False
+    waits = payload["wait_for"]
+    if not waits:
+        return False
+    observed_change = False
+    for wait in waits:
+        if not isinstance(wait, dict):
+            return False
+        watched = conn.execute(
+            "SELECT status, outcome, artifact_generation FROM tasks WHERE id = ?",
+            (wait.get("task_id"),),
+        ).fetchone()
+        if watched is None:
+            return False
+        required_status = wait.get("required_status")
+        if required_status is not None and watched["status"] != required_status:
+            return False
+        outcomes = wait.get("required_outcomes") or []
+        if outcomes and watched["outcome"] not in outcomes:
+            return False
+        generation = wait.get("required_artifact_generation")
+        if generation is not None and watched["artifact_generation"] != generation:
+            return False
+        latest = _latest_dependency_event_id(conn, wait["task_id"])
+        observed_change = observed_change or latest > int(wait.get("observed_event_id") or 0)
+    return observed_change
+
+
+def _wake_dependency_waiters_for_task(
+    conn: sqlite3.Connection, upstream_task_id: str,
+) -> int:
+    """Wake matching dependency gates inside the caller's write transaction."""
+    woke = 0
+    rows = conn.execute(
+        "SELECT id, gate_payload FROM tasks "
+        "WHERE status = 'blocked' AND gate_type = 'dependency'"
+    ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(row["gate_payload"] or "null")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        waits = payload.get("wait_for") if isinstance(payload, dict) else None
+        if not isinstance(waits, list) or upstream_task_id not in {
+            wait.get("task_id") for wait in waits if isinstance(wait, dict)
+        }:
+            continue
+        if not _dependency_wait_matches(conn, payload):
+            continue
+        task_id = row["id"]
+        if not _all_dependencies_satisfied(conn, task_id):
+            continue
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'ready', gate_type = NULL, "
+            "gate_payload = NULL, block_kind = NULL "
+            "WHERE id = ? AND status = 'blocked' AND gate_type = 'dependency'",
+            (task_id,),
+        )
+        if cur.rowcount:
+            _append_event(
+                conn, task_id, "dependency_woke",
+                {"upstream_task_id": upstream_task_id},
+            )
+            woke += 1
+    return woke
 
 
 def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
@@ -3659,9 +3782,9 @@ def recompute_ready(
     Returns the number of tasks promoted.  Safe to call inside or outside
     an existing transaction; it opens its own IMMEDIATE txn.
 
-    ``blocked`` tasks are also considered for promotion (so a task
-    blocked purely by a parent dependency unblocks itself when the
-    parent completes), *except* in two cases:
+    Circuit-breaker ``blocked`` tasks are also considered for generic
+    promotion. Typed dependency gates are deliberately excluded because their
+    upstream event transaction owns the wake transition. Other exceptions:
 
     1. The most recent block event was a worker-initiated
        ``kanban_block`` — those stay blocked until an explicit
@@ -3706,11 +3829,9 @@ def recompute_ready(
                 "human_decision", "external_event", "capability", "clarification",
             }:
                 continue
-            if (
-                gate_row
-                and gate_row["gate_type"] == "dependency"
-                and not _dependency_wait_is_wakeable(conn, task_id)
-            ):
+            if gate_row and gate_row["gate_type"] == "dependency":
+                # Dependency gates are event-driven. Only the upstream write
+                # transaction may wake and clear them.
                 continue
             if _all_dependencies_satisfied(conn, task_id):
                 if cur_status == "blocked":
@@ -3765,6 +3886,17 @@ def claim_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        gate = conn.execute(
+            "SELECT gate_type FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if gate and gate["gate_type"] is not None:
+            if gate["gate_type"] == "dependency":
+                conn.execute(
+                    "UPDATE tasks SET status = 'blocked' "
+                    "WHERE id = ? AND status = 'ready'",
+                    (task_id,),
+                )
+            return None
         # Structural invariant: never transition ready -> running while any
         # parent is not yet 'done'. This is the single enforcement point
         # regardless of which writer (create_task, link_tasks, unblock_task,
@@ -4431,7 +4563,9 @@ def complete_task(
                        claim_expires= NULL,
                        worker_pid   = NULL,
                        block_kind   = NULL,
-                       block_recurrences = 0
+                       block_recurrences = 0,
+                       gate_type    = NULL,
+                       gate_payload = NULL
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'blocked')
                 """,
@@ -4449,7 +4583,9 @@ def complete_task(
                        claim_expires= NULL,
                        worker_pid   = NULL,
                        block_kind   = NULL,
-                       block_recurrences = 0
+                       block_recurrences = 0,
+                       gate_type    = NULL,
+                       gate_payload = NULL
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'blocked')
                    AND current_run_id = ?
@@ -4506,6 +4642,9 @@ def complete_task(
             completed_payload,
             run_id=run_id,
         )
+        # Event-driven waits wake in this same transaction. If either the
+        # upstream completion or wake fails, SQLite rolls both back.
+        _wake_dependency_waiters_for_task(conn, task_id)
     # Prose-scan the summary + result for t_<hex> references that do
     # not resolve. Advisory — does not block the completion. Runs in
     # its own txn so the completion itself is already durable by the
@@ -4545,6 +4684,52 @@ def complete_task(
         run_id=run_id,
         summary=(summary if summary is not None else result),
     )
+    return True
+
+
+def record_artifact_generation(
+    conn: sqlite3.Connection, task_id: str, artifact_generation: int,
+) -> bool:
+    """Persist an artifact revision and wake matching waiters atomically."""
+    if (
+        isinstance(artifact_generation, bool)
+        or not isinstance(artifact_generation, int)
+        or artifact_generation < 0
+    ):
+        raise ValueError("artifact_generation must be a non-negative integer")
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET artifact_generation = ? WHERE id = ?",
+            (artifact_generation, task_id),
+        )
+        if cur.rowcount != 1:
+            return False
+        _append_event(
+            conn,
+            task_id,
+            "artifact_updated",
+            {"artifact_generation": artifact_generation},
+        )
+        _wake_dependency_waiters_for_task(conn, task_id)
+    return True
+
+
+def record_task_outcome(
+    conn: sqlite3.Connection, task_id: str, outcome: str,
+) -> bool:
+    """Persist a semantic outcome revision and wake matching waiters atomically."""
+    normalized_outcome = _normalize_task_outcome(outcome)
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET outcome = ? WHERE id = ? AND outcome IS NOT ?",
+            (normalized_outcome, task_id, normalized_outcome),
+        )
+        if cur.rowcount != 1:
+            return False
+        _append_event(
+            conn, task_id, "outcome_changed", {"outcome": normalized_outcome},
+        )
+        _wake_dependency_waiters_for_task(conn, task_id)
     return True
 
 
@@ -5078,12 +5263,7 @@ def block_task(
     reason: Optional[str] = None,
     kind: Optional[str] = None,
     expected_run_id: Optional[int] = None,
-    wait_on_task_id: Optional[str] = None,
-    wait_on_event_id: Optional[int] = None,
-    wait_on_revision: Optional[int] = None,
-    required_status: Optional[str] = None,
-    required_outcomes: Optional[Iterable[str]] = None,
-    required_artifact_generation: Optional[int] = None,
+    wait_for: Optional[Iterable[dict[str, Any]]] = None,
 ) -> bool:
     """Transition ``running``/``ready`` → ``blocked`` (or route elsewhere).
 
@@ -5091,11 +5271,9 @@ def block_task(
     un-typed block) drives routing instead of every block landing in one
     undifferentiated ``blocked`` bucket:
 
-    * ``dependency`` — the task is only waiting on another task. It does NOT
-      sit in ``blocked`` (where a cron would keep "unblocking" it); it goes to
-      ``todo`` so the existing parent-gating / ``recompute_ready`` machinery
-      promotes it automatically once its parents finish. No human, no cron, no
-      retry storm. This is Dale's "Type 2 — dependency blocked".
+    * ``dependency`` — persists one or more structured watched predicates in
+      ``blocked``. Only a matching upstream completion/outcome/artifact event
+      wakes it, in the same SQLite transaction. Dispatcher ticks never poll it.
 
     * ``needs_input`` / ``capability`` / ``None`` — "truly blocked" (Dale's
       "Type 1"). Lands in ``blocked`` for a human. BUT: each time such a task
@@ -5117,32 +5295,13 @@ def block_task(
             f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None"
         )
     wait_payload = None
-    if kind == "dependency" and wait_on_task_id:
-        required_status, normalized_outcomes, required_artifact_generation = (
-            _normalize_link_predicates(
-                required_status,
-                required_outcomes,
-                required_artifact_generation,
-            )
-        )
-        if wait_on_event_id is None:
-            event_row = conn.execute(
-                "SELECT COALESCE(MAX(id), 0) AS revision FROM task_events "
-                "WHERE task_id = ? AND kind IN ('completed', 'artifact_updated', 'outcome_changed')",
-                (wait_on_task_id,),
-            ).fetchone()
-            wait_on_event_id = int(event_row["revision"] or 0)
-        wait_payload = {
-            "wait_on_task_id": wait_on_task_id,
-            "wait_on_event_id": int(wait_on_event_id),
-            "wait_on_revision": wait_on_revision,
-            "required_status": required_status,
-            "required_outcomes": normalized_outcomes,
-            "required_artifact_generation": required_artifact_generation,
-        }
     routed_to = "blocked"
     recurrences = 0
     with write_txn(conn):
+        if kind == "dependency":
+            # Normalize and validate before the task row is mutated. Any error
+            # rolls back this transaction with the running claim intact.
+            wait_payload = _dependency_wait_payload(conn, task_id, wait_for)
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?",
             (task_id,),
@@ -5157,15 +5316,13 @@ def block_task(
             else 0
         )
 
-        # Dependency blocks never enter the human ``blocked`` bucket — they
-        # wait in ``todo`` and let ``recompute_ready`` gate on parents. Routing
-        # here (rather than ``blocked``) is what keeps a cron from ever seeing
-        # a dependency-wait as something to "unblock".
+        # Dependency gates remain blocked and can only be woken by a matching
+        # upstream event transaction (never by generic ready recomputation).
         if kind == "dependency":
             cur = conn.execute(
                 """
                 UPDATE tasks
-                   SET status        = 'todo',
+                   SET status        = 'blocked',
                        claim_lock    = NULL,
                        claim_expires = NULL,
                        worker_pid    = NULL,
@@ -5193,7 +5350,7 @@ def block_task(
                 conn, task_id, "dependency_wait",
                 {"reason": reason, "kind": kind, "gate": wait_payload}, run_id=run_id,
             )
-            routed_to = "todo"
+            routed_to = "blocked"
             _blocked_task = get_task(conn, task_id)
             _fire_kanban_lifecycle_hook(
                 "kanban_task_blocked",
@@ -5306,10 +5463,9 @@ def block_task(
                 {"reason": reason, "kind": kind, "recurrences": recurrences},
                 run_id=run_id,
             )
-        if kind is not None:
+        if kind in {"needs_input", "capability"}:
             gate_type = {
                 "needs_input": "human_decision",
-                "transient": "external_event",
                 "capability": "capability",
             }[kind]
             conn.execute(
@@ -5464,6 +5620,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         # start for the dispatcher's retry budget.
         cur = conn.execute(
             "UPDATE tasks SET status = ?, current_run_id = NULL, "
+            "gate_type = NULL, gate_payload = NULL, "
             "consecutive_failures = 0, last_failure_error = NULL "
             "WHERE id = ? AND status IN ('blocked', 'scheduled')",
             (new_status, task_id),

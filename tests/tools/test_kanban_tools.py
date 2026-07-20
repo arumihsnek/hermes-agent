@@ -781,24 +781,27 @@ def test_block_goal_mode_rejects_disallowed_kind(monkeypatch, tmp_path):
 
 
 def test_block_goal_mode_allows_dependency_kind(monkeypatch, tmp_path):
-    """`dependency` and `needs_input` represent a genuine external blocker
-    the worker cannot resolve itself — these remain ungated.
-
-    `dependency` routes to status='todo' (not 'blocked') per block_task's
-    own kind-routing — the goal loop still treats anything outside
-    running/ready/done/blocked as a stop, so this is still a legitimate,
-    judge-free exit; it's just not the literal 'blocked' status."""
+    """A goal worker may enter a structured event-driven dependency gate."""
     from tools import kanban_tools as kt
     from hermes_cli import kanban_db as kb
 
     tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
-    out = kt._handle_block({"reason": "waiting on another task", "kind": "dependency"})
+    conn = kb.connect()
+    try:
+        upstream = kb.create_task(conn, title="upstream")
+    finally:
+        conn.close()
+    out = kt._handle_block({
+        "reason": "waiting on another task",
+        "kind": "dependency",
+        "wait_for": [{"task_id": upstream, "required_status": "done"}],
+    })
     d = json.loads(out)
     assert d.get("ok") is True
 
     conn = kb.connect()
     try:
-        assert kb.get_task(conn, tid).status == "todo"
+        assert kb.get_task(conn, tid).status == "blocked"
     finally:
         conn.close()
 

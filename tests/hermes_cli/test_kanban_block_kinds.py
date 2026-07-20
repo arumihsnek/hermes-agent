@@ -5,8 +5,8 @@ task, a cron unblocks it, the worker re-blocks for the same reason, repeat
 forever. The fix gives ``block_task`` a typed ``kind`` and a persistent
 ``block_recurrences`` counter:
 
-* ``dependency`` blocks route to ``todo`` (parent-gated, auto-resumed) and
-  never enter the human ``blocked`` bucket a cron would keep unblocking.
+* ``dependency`` blocks persist structured predicates in ``blocked`` and wake
+  only from a matching upstream event transaction.
 * ``needs_input`` / ``capability`` / un-typed blocks land in ``blocked``;
   each same-cause re-block after an unblock increments ``block_recurrences``,
   and at ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
@@ -135,14 +135,18 @@ def test_block_loop_detected_event_emitted(kanban_home: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_dependency_block_routes_to_todo(kanban_home: Path) -> None:
-    """Dependency waits never enter the human 'blocked' bucket."""
+def test_dependency_block_routes_to_blocked(kanban_home: Path) -> None:
+    """Dependency waits are blocked but are not generic sticky human blocks."""
     with kb.connect_closing() as conn:
         tid = _running_task(conn)
-        assert kb.block_task(conn, tid, reason="need X first", kind="dependency")
+        assert kb.block_task(
+            conn, tid, reason="need X first", kind="dependency",
+            wait_for=[{"task_id": kb.create_task(conn, title="upstream"), "required_status": "done"}],
+        )
         t = kb.get_task(conn, tid)
-        assert t.status == "todo"
+        assert t.status == "blocked"
         assert t.block_kind == "dependency"
+        assert not kb._has_sticky_block(conn, tid)
 
 
 def test_dependency_then_parent_done_promotes(kanban_home: Path) -> None:
@@ -150,15 +154,17 @@ def test_dependency_then_parent_done_promotes(kanban_home: Path) -> None:
     with kb.connect_closing() as conn:
         parent = kb.create_task(conn, title="parent", assignee="worker")
         child = _running_task(conn, title="child")
-        kb.link_tasks(conn, parent_id=parent, child_id=child)
-        kb.block_task(conn, child, reason="wait", kind="dependency")
-        assert kb.get_task(conn, child).status == "todo"
-        # Finish the parent, then let recompute_ready run.
+        kb.link_tasks(conn, parent_id=parent, child_id=child, required_status="done")
+        kb.block_task(
+            conn, child, reason="wait", kind="dependency",
+            wait_for=[{"task_id": parent, "required_status": "done"}],
+        )
+        assert kb.get_task(conn, child).status == "blocked"
+        # Parent completion wakes the waiter in the same transaction.
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (parent,))
         kb.claim_task(conn, parent, claimer="worker")
         kb.complete_task(conn, parent, result="done")
-        kb.recompute_ready(conn)
         assert kb.get_task(conn, child).status == "ready"
 
 
