@@ -370,6 +370,7 @@ def test_complete_schema_and_handler_support_outcome_waits(worker_env):
         conn.close()
 
 
+
 @pytest.mark.parametrize("value", ["unknown", " ", 7])
 def test_complete_handler_rejects_invalid_outcome(worker_env, value):
     from hermes_cli import kanban_db as kb

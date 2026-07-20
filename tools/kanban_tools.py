@@ -533,6 +533,9 @@ def _handle_complete(args: dict, **kw) -> str:
         if not isinstance(outcome, str) or not outcome.strip():
             return tool_error("outcome must be a non-empty string")
         outcome = outcome.strip().lower()
+    handoff = metadata.get("handoff") if isinstance(metadata, dict) else None
+    if artifact_generation is None and isinstance(handoff, dict):
+        artifact_generation = handoff.get("artifact_generation")
     if artifact_generation is not None and (
         isinstance(artifact_generation, bool)
         or not isinstance(artifact_generation, int)
@@ -674,7 +677,12 @@ def _handle_complete(args: dict, **kw) -> str:
                     f"could not complete {tid} (unknown id or already terminal)"
                 )
             run = kb.latest_run(conn, tid)
-            return _ok(task_id=tid, run_id=run.id if run else None)
+            review_task_id = None
+            if isinstance(handoff, dict):
+                review_task_id = kb.create_review_task(
+                    conn, tid, handoff=handoff,
+                )
+            return _ok(task_id=tid, run_id=run.id if run else None, review_task_id=review_task_id)
         finally:
             conn.close()
     except ValueError as e:
@@ -682,6 +690,28 @@ def _handle_complete(args: dict, **kw) -> str:
     except Exception as e:
         logger.exception("kanban_complete failed")
         return tool_error(f"kanban_complete: {e}")
+
+
+def _handle_complete_review(args: dict, **kw) -> str:
+    tid = _default_task_id(args.get("task_id"))
+    if not tid:
+        return tool_error("task_id is required (or set HERMES_KANBAN_TASK in the env)")
+    board = args.get("board")
+    try:
+        kb, conn = _connect(board=board)
+        try:
+            ok = kb.complete_review_task(
+                conn, tid, verdict=args.get("verdict", ""),
+                blocking_findings=args.get("blocking_findings"), evidence=args.get("evidence"),
+            )
+            return _ok(task_id=tid) if ok else tool_error(f"review {tid} not found or already terminal")
+        finally:
+            conn.close()
+    except ValueError as exc:
+        return tool_error(f"kanban_complete_review: {exc}")
+    except Exception as exc:
+        logger.exception("kanban_complete_review failed")
+        return tool_error(f"kanban_complete_review: {exc}")
 
 
 def _handle_block(args: dict, **kw) -> str:
@@ -1253,7 +1283,11 @@ KANBAN_COMPLETE_SCHEMA = {
                 "description": (
                     "Free-form dict of structured facts about this "
                     "attempt — {\"changed_files\": [...], \"tests_run\": 12, "
-                    "\"findings\": [...]}. Surfaced to downstream "
+                    "\"findings\": [...], \"handoff\": {\"handoff_version\": 1, "
+                    "\"artifact_ref\": \"immutable-ref\", \"artifact_generation\": 1, "
+                    "...}}. A complete handoff automatically opens one "
+                    "artifact-versioned peer review; incomplete handoffs "
+                    "never create a reviewer. Surfaced to downstream "
                     "workers alongside ``summary``."
                 ),
             },
@@ -1326,6 +1360,23 @@ KANBAN_COMPLETE_SCHEMA = {
         "required": [],
     },
 }
+
+KANBAN_COMPLETE_REVIEW_SCHEMA = {
+    "name": "kanban_complete_review",
+    "description": "Complete a peer-review card with one structured verdict and deterministic routing.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "task_id": {"type": "string", "description": _DESC_TASK_ID_DEFAULT},
+            "verdict": {"type": "string", "enum": ["ACCEPT", "NEEDS_CHANGES", "BLOCKED", "INSUFFICIENT_EVIDENCE"]},
+            "blocking_findings": {"type": "array", "items": {"type": "string"}},
+            "evidence": {"type": "array", "items": {"type": "string"}},
+            "board": _board_schema_prop(),
+        },
+        "required": ["verdict"],
+    },
+}
+
 
 KANBAN_BLOCK_SCHEMA = {
     "name": "kanban_block",
@@ -1689,6 +1740,15 @@ registry.register(
     handler=_handle_complete,
     check_fn=_check_kanban_mode,
     emoji="✔",
+)
+
+registry.register(
+    name="kanban_complete_review",
+    toolset="kanban",
+    schema=KANBAN_COMPLETE_REVIEW_SCHEMA,
+    handler=_handle_complete_review,
+    check_fn=_check_kanban_mode,
+    emoji="🔎",
 )
 
 registry.register(

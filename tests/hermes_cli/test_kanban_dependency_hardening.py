@@ -366,6 +366,7 @@ def test_delete_active_watched_upstream_is_rejected_without_stranding_waiter(
         ).fetchone() is not None
 
 
+
 def test_delete_structural_parent_of_dependency_gate_is_rejected(
     kanban_home: Path,
 ) -> None:

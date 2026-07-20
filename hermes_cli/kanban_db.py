@@ -122,6 +122,7 @@ VALID_GATE_TYPES = frozenset(
         "clarification",
     }
 )
+VALID_REVIEW_VERDICTS = frozenset({"ACCEPT", "NEEDS_CHANGES", "BLOCKED", "INSUFFICIENT_EVIDENCE"})
 
 # Typed block reasons. Distinguishes the two fundamentally different things a
 # worker (or human) means by "blocked", so each can be routed differently
@@ -946,6 +947,11 @@ class Task:
     gate_type: Optional[str] = None
     gate_payload: Optional[dict] = None
     artifact_generation: Optional[int] = None
+    review_of_task_id: Optional[str] = None
+    artifact_ref: Optional[str] = None
+    review_generation: Optional[int] = None
+    verdict: Optional[str] = None
+    review_payload: Optional[dict] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Task":
@@ -1041,6 +1047,17 @@ class Task:
                 int(row["artifact_generation"])
                 if "artifact_generation" in keys and row["artifact_generation"] is not None
                 else None
+            ),
+            review_of_task_id=row["review_of_task_id"] if "review_of_task_id" in keys else None,
+            artifact_ref=row["artifact_ref"] if "artifact_ref" in keys else None,
+            review_generation=(
+                int(row["review_generation"])
+                if "review_generation" in keys and row["review_generation"] is not None else None
+            ),
+            verdict=row["verdict"] if "verdict" in keys else None,
+            review_payload=(
+                _parse_json_object(row["review_payload"])
+                if "review_payload" in keys and row["review_payload"] else None
             ),
         )
 
@@ -1223,7 +1240,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     outcome              TEXT,
     gate_type            TEXT,
     gate_payload         TEXT,
-    artifact_generation  INTEGER
+    artifact_generation  INTEGER,
+    review_of_task_id    TEXT,
+    artifact_ref         TEXT,
+    review_generation    INTEGER,
+    verdict              TEXT,
+    review_payload       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -2047,6 +2069,18 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             "block_recurrences INTEGER NOT NULL DEFAULT 0",
         )
 
+    # Ensure the core status column exists for indexes that reference it.
+    # In the standard SCHEMA_SQL status is part of CREATE TABLE, but a
+    # caller that runs _migrate_add_optional_columns directly on a
+    # pared-down legacy schema needs it added before we reference it.
+    if "status" not in cols:
+        _add_column_if_missing(
+            conn,
+            "tasks",
+            "status",
+            "status TEXT DEFAULT 'todo'",
+        )
+
     # Typed workflow metadata is nullable so historical tasks keep their
     # legacy semantics. NULL link predicates are unconditional edges.
     for name, definition in (
@@ -2054,6 +2088,11 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         ("gate_type", "gate_type TEXT"),
         ("gate_payload", "gate_payload TEXT"),
         ("artifact_generation", "artifact_generation INTEGER"),
+        ("review_of_task_id", "review_of_task_id TEXT"),
+        ("artifact_ref", "artifact_ref TEXT"),
+        ("review_generation", "review_generation INTEGER"),
+        ("verdict", "verdict TEXT"),
+        ("review_payload", "review_payload TEXT"),
     ):
         if name not in cols:
             _add_column_if_missing(conn, "tasks", name, definition)
@@ -2085,6 +2124,11 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_active_review_artifact "
+        "ON tasks(review_of_task_id, review_generation, artifact_ref) "
+        "WHERE review_of_task_id IS NOT NULL AND status NOT IN ('archived', 'done')"
     )
     # Direct callers of this additive migrator may provide a pared-down legacy
     # schema without first executing SCHEMA_SQL. Create the normalized reverse
@@ -5319,6 +5363,175 @@ def edit_completed_task_result(
     return True
 
 
+def set_task_gate(
+    conn: sqlite3.Connection, task_id: str, gate_type: str, payload: Optional[dict] = None,
+) -> bool:
+    """Set a typed gate without changing execution status."""
+    gate_type = _normalize_gate_type(gate_type)
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET gate_type = ?, gate_payload = ? WHERE id = ?",
+            (gate_type, json.dumps(payload or {}, ensure_ascii=False), task_id),
+        )
+        return cur.rowcount == 1
+
+
+_HANDOFF_FIELDS = {
+    "handoff_version", "producer_task_id", "producer_profile", "artifact_ref",
+    "artifact_generation", "workspace", "scope", "verification", "known_risks",
+}
+
+
+def _validate_review_handoff(source_task_id: str, handoff: Any) -> Optional[dict]:
+    if not isinstance(handoff, dict) or not _HANDOFF_FIELDS.issubset(handoff):
+        return None
+    if handoff.get("handoff_version") != 1 or handoff.get("producer_task_id") != source_task_id:
+        return None
+    ref, generation = handoff.get("artifact_ref"), handoff.get("artifact_generation")
+    if not isinstance(ref, str) or not ref.strip() or isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+        return None
+    workspace = handoff.get("workspace")
+    if not isinstance(workspace, dict) or not workspace.get("kind") or not workspace.get("path"):
+        return None
+    return json.loads(json.dumps(handoff, ensure_ascii=False, sort_keys=True))
+
+
+def create_review_task(
+    conn: sqlite3.Connection, source_task_id: str, *, handoff: dict,
+    reviewer_profile: Optional[str] = None,
+) -> Optional[str]:
+    """Create one review card for a complete immutable artifact handoff."""
+    frozen = _validate_review_handoff(source_task_id, handoff)
+    source = get_task(conn, source_task_id)
+    if frozen is None or source is None or source.gate_type in {
+        "human_decision", "external_event", "capability", "clarification", "dependency",
+    }:
+        return None
+    reviewer_profile = reviewer_profile or _resolve_reviewer_profile()
+    if not reviewer_profile:
+        return None
+    generation, ref = int(frozen["artifact_generation"]), str(frozen["artifact_ref"])
+    try:
+        from hermes_cli.config import load_config
+        limit = int(((load_config() or {}).get("kanban") or {}).get("review_required", {}).get("max_generations", 3))
+    except Exception:
+        limit = 3
+    if generation > limit:
+        with write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET gate_type='human_decision', gate_payload=? WHERE id=?",
+                (json.dumps({"reason": "review generation limit reached", "limit": limit}), source_task_id),
+            )
+            _append_event(conn, source_task_id, "review_generation_limit", {"generation": generation, "limit": limit})
+        return None
+    existing = conn.execute(
+        "SELECT id FROM tasks WHERE review_of_task_id=? AND review_generation=? AND artifact_ref=? AND status NOT IN ('archived','done') LIMIT 1",
+        (source_task_id, generation, ref),
+    ).fetchone()
+    if existing:
+        return existing["id"]
+    body = json.dumps(frozen, ensure_ascii=False, sort_keys=True)
+    review_id = create_task(
+        conn, title=f"Review: {source.title or source_task_id}", body=body,
+        assignee=reviewer_profile, created_by="kanban.review_workflow",
+        workspace_kind=source.workspace_kind or "scratch", workspace_path=source.workspace_path,
+        idempotency_key=f"review:{source_task_id}:{generation}:{ref}", initial_status="blocked",
+    )
+    with write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET status='review', review_of_task_id=?, artifact_ref=?, review_generation=?, gate_type='peer_review', gate_payload=? WHERE id=?",
+            (source_task_id, ref, generation, body, review_id),
+        )
+        if source.gate_type is None:
+            conn.execute(
+                "UPDATE tasks SET artifact_generation=?, gate_type='peer_review', gate_payload=? WHERE id=?",
+                (generation, json.dumps({"review_task_id": review_id, "artifact_generation": generation}), source_task_id),
+            )
+        else:
+            conn.execute("UPDATE tasks SET artifact_generation=? WHERE id=? AND (artifact_generation IS NULL OR artifact_generation < ?)", (generation, source_task_id, generation))
+        _append_event(conn, source_task_id, "review_created", {"review_task_id": review_id, "artifact_generation": generation, "artifact_ref": ref})
+    return review_id
+
+
+def complete_review_task(
+    conn: sqlite3.Connection, review_task_id: str, *, verdict: str,
+    blocking_findings: Optional[list] = None, evidence: Optional[list] = None,
+) -> bool:
+    """Persist a structured verdict and route the workflow deterministically.
+
+    Atomically closes the review task's claim and run lifecycle so a
+    completed review cannot be reopened.  Returns False if the review
+    is already done/archived (replay guard).
+    """
+    verdict = str(verdict).strip().upper()
+    if verdict not in VALID_REVIEW_VERDICTS:
+        raise ValueError(f"verdict must be one of {sorted(VALID_REVIEW_VERDICTS)}")
+    findings, reproduced = list(blocking_findings or []), list(evidence or [])
+    with write_txn(conn):
+        review = conn.execute("SELECT * FROM tasks WHERE id=? AND review_of_task_id IS NOT NULL", (review_task_id,)).fetchone()
+        if review is None or review["status"] in ("done", "archived"):
+            return False
+        action = "integrate" if verdict == "ACCEPT" else ("correct" if verdict in {"NEEDS_CHANGES", "INSUFFICIENT_EVIDENCE"} else "human_decision")
+        payload = {"review_version": 1, "review_of_task_id": review["review_of_task_id"], "artifact_ref": review["artifact_ref"], "artifact_generation": review["review_generation"], "verdict": verdict, "blocking_findings": findings, "evidence_reproduced": reproduced, "required_next_transition": {"action": action}}
+        now = int(time.time())
+        # Atomically close claim state and mark done.
+        conn.execute(
+            "UPDATE tasks SET status='done', outcome=?, verdict=?, review_payload=?, "
+            "  gate_type=NULL, gate_payload=NULL, completed_at=?, "
+            "  claim_lock=NULL, claim_expires=NULL, worker_pid=NULL "
+            "WHERE id=? AND status IN ('running', 'review')",
+            (verdict.lower(), verdict, json.dumps(payload, ensure_ascii=False), now, review_task_id),
+        )
+        # Close the current run if one exists.
+        run_id_row = conn.execute(
+            "SELECT current_run_id FROM tasks WHERE id=?", (review_task_id,),
+        ).fetchone()
+        if run_id_row and run_id_row["current_run_id"]:
+            conn.execute(
+                "UPDATE task_runs SET status='completed', outcome='completed', "
+                "  ended_at=? WHERE id=? AND ended_at IS NULL",
+                (now, int(run_id_row["current_run_id"])),
+            )
+        source_id = review["review_of_task_id"]
+        if verdict == "ACCEPT":
+            conn.execute(
+                "UPDATE tasks SET status='done', outcome='accept', "
+                "  artifact_generation=COALESCE(?, artifact_generation), "
+                "  gate_type=NULL, gate_payload=NULL, completed_at=? WHERE id=?",
+                (review["review_generation"], now, source_id),
+            )
+        elif verdict == "NEEDS_CHANGES":
+            conn.execute(
+                "UPDATE tasks SET outcome='needs_changes', "
+                "  artifact_generation=COALESCE(?, artifact_generation), "
+                "  gate_type='peer_review', gate_payload=? WHERE id=?",
+                (review["review_generation"],
+                 json.dumps({"review_task_id": review_task_id, "findings": findings}),
+                 source_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE tasks SET outcome=?, gate_type=? WHERE id=?",
+                (verdict.lower(), "peer_review" if verdict == "INSUFFICIENT_EVIDENCE" else "human_decision", source_id),
+            )
+        _append_event(conn, review_task_id, "review_verdict", payload)
+        _append_event(conn, source_id, "review_routed", {"review_task_id": review_task_id, "verdict": verdict, "action": action})
+        if verdict == "ACCEPT":
+            _wake_dependency_waiters_for_task(conn, source_id)
+    if verdict == "ACCEPT":
+        recompute_ready(conn)
+    elif verdict == "NEEDS_CHANGES":
+        source = get_task(conn, review["review_of_task_id"])
+        if source:
+            create_task(conn, title=f"Correct: {source.title or source.id}",
+                        body=json.dumps({"source_task_id": source.id, "artifact_generation": review["review_generation"], "findings": findings}),
+                        assignee=source.assignee, created_by="kanban.review_workflow",
+                        workspace_kind=source.workspace_kind or "scratch",
+                        workspace_path=source.workspace_path,
+                        idempotency_key=f"correction:{source.id}:{review['review_generation']}:{review_task_id}")
+    return True
+
+
 # Sentinel string that worker and operator ``kanban_block`` calls
 # prefix the reason with to signal "this is a review handoff, please
 # auto-create a reviewer card." Matched case-insensitively and
@@ -5701,27 +5914,19 @@ def block_task(
         run_id=run_id,
         reason=reason,
     )
-    # Auto-create a reviewer card on a first-time ``review-required``
-    # block. Runs AFTER the write txn commits so the new card is
-    # visible to the dispatcher's next tick, and AFTER the lifecycle
-    # hook so plugin observers see the source block first. Bails out
-    # silently on a missing profile or any internal error — the
-    # source task is already correctly ``blocked``; the auto-create
-    # is a best-effort convenience on top.
+    # Legacy prefix adapter: retain recognition for migration visibility, but
+    # never manufacture a review without an immutable handoff.
     if (
         _review_required_reason(reason)
         and kind == "needs_input"
-        and routed_to == "blocked"  # never auto-decompose from triage
+        and routed_to == "blocked"
         and _blocked_task is not None
     ):
-        _auto_create_reviewer_card(
-            conn,
-            task_id,
-            _blocked_task.title or "",
-            _blocked_task.assignee,
-            _blocked_task.body,
-            reason,
-        )
+        with write_txn(conn):
+            _append_event(
+                conn, task_id, "deprecated_review_required_prefix",
+                {"reason": reason, "replacement": "typed peer_review gate + handoff_version=1"},
+            )
     return True
 
 

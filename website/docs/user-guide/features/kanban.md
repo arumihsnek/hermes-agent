@@ -413,7 +413,12 @@ hermes kanban create "audit auth flow" \
 
 The dispatcher emits one `--skills <name>` flag per skill listed, so the worker spawns with all of them loaded on top of the auto-injected kanban guidance. The skill names must match skills that are actually installed on the assignee's profile (run `hermes skills list` to see what's available); there's no runtime install.
 
-### Goal-mode cards (`--goal`)
+### Artifact-versioned peer review
+
+Peer review is a closed workflow, not a free-text `review-required` block. A producer must leave an immutable `handoff_version: 1` record containing `producer_task_id`, `artifact_ref`, `artifact_generation`, workspace, scope, acceptance matrix, verification, and risks. The review card is keyed by `(source task, artifact generation, artifact ref)`, so retries are idempotent. Reviewers persist one structured verdict (`ACCEPT`, `NEEDS_CHANGES`, `BLOCKED`, or `INSUFFICIENT_EVIDENCE`); `ACCEPT` wakes only outcome- and generation-matching integration edges, while corrections create one tied remediation generation. Human, external, capability, clarification, and dependency gates never auto-create reviewers.
+
+The historical `review-required:` reason prefix remains only as a deprecated migration adapter. It does not bypass the immutable-handoff requirement and emits a deprecation event; new workers should use a typed `peer_review` gate and structured handoff.
+
 
 By default each worker gets **one shot** at its card — do the work, call `kanban_complete`/`kanban_block`, exit. Pass `--goal` (CLI) or `goal_mode=True` (the `kanban_create` tool / dashboard) to instead run that worker in a **goal loop**, the same Ralph-style engine behind the `/goal` slash command: after every turn an auxiliary judge checks the worker's output against the card's title + body (treated as the acceptance criteria), and if the work isn't done — and the turn budget remains — the worker keeps going **in the same session** until the judge agrees, the worker terminates the task itself, or the budget runs out (which **blocks** the card for human review rather than exiting silently).
 

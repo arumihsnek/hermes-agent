@@ -56,15 +56,14 @@ Every claim must end in exactly one of:
 
 The kanban kernel enforces that exactly one of these terminates each run. A worker that calls neither and exits normally is treated as crashed.
 
-## Outputs and the review-required convention
+## Outputs and artifact-versioned peer review
 
-For most code-changing tasks, the work isn't truly *done* the moment the worker finishes — it needs a human reviewer. The kanban kernel doesn't enforce this distinction (a "code-changing task" is fuzzy and forcing block-instead-of-complete on every code worker would break flows where no review is wanted). It's a convention layered on top:
+For most code-changing tasks, the work isn't truly *done* the moment the worker finishes — it needs a deterministic peer review. Use `kanban_complete` with a complete immutable `metadata.handoff` containing the handoff version, producer identity, artifact ref and generation, workspace, scope, acceptance matrix, verification, and known risks. The kernel opens one review card per source + generation + artifact ref.
 
-- **Block instead of complete**, with `reason` prefixed `review-required: ` so the dashboard / `hermes kanban show` surfaces the row as awaiting review.
-- **Drop structured metadata into a `kanban_comment` first** since `kanban_block` only carries the human-readable `reason`. Comments are the durable annotation channel — every audit-relevant field (changed_files, tests_run, diff_path or PR url, decisions) belongs there.
-- **Reviewer either approves and unblocks**, which respawns the worker with the comment thread for follow-ups; or asks for changes via another comment, which the next worker run sees as part of `kanban_show`'s context.
+Reviewers persist exactly one structured verdict: `ACCEPT`, `NEEDS_CHANGES`, `BLOCKED`, or `INSUFFICIENT_EVIDENCE`. Acceptance wakes only matching integration dependencies; corrections create a tied remediation generation. Human, external, capability, clarification, and dependency gates never auto-create reviewers.
 
-The injected `KANBAN_GUIDANCE` covers both `kanban_complete` (truly terminal tasks — typo fixes, docs changes, research writeups) and the `review-required` block pattern.
+The historical `review-required:` prefix is a deprecated compatibility adapter. It never bypasses the immutable-handoff requirement and emits a deprecation event; new workers should use the structured handoff workflow.
+
 
 ## Logs and audit trail
 
