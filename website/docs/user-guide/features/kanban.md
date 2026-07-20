@@ -267,7 +267,8 @@ hermes kanban block    t_abc "need input" --ids t_def t_hij
 |---|---|---|
 | `kanban_show` | Read the current task (title, body, prior attempts, parent handoffs, comments, full pre-formatted `worker_context`). Defaults to the env's task id. | — |
 | `kanban_list` | List task summaries with filters for `assignee`, `status`, `tenant`, archived visibility, and limit. Intended for orchestrators discovering board work. | — |
-| `kanban_complete` | Finish with `summary` + `metadata` structured handoff; optionally publish a monotonic `artifact_generation` and semantic `outcome` (`accept`, `needs_changes`, etc.) atomically so matching dependency gates can wake. | at least one of `summary` / `result` |
+| `kanban_complete` | Finish with `summary` + `metadata` structured handoff; optionally publish a monotonic `artifact_generation` and semantic `outcome` (`accept`, `needs_changes`, etc.) atomically so matching dependency gates can wake. If `metadata.handoff` is a valid immutable review handoff, a peer review card is created automatically. | at least one of `summary` / `result` |
+| `kanban_complete_review` | Submit a structured verdict for an artifact-versioned peer review card. Routing is deterministic: `ACCEPT` closes the review and wakes integration edges; `NEEDS_CHANGES` creates one coder remediation task; `INSUFFICIENT_EVIDENCE` routes to evidence remediation; `BLOCKED` routes to human decision. | `verdict` |
 | `kanban_block` | Stop work and route by why: `kind=dependency` persists a structured `wait_for` predicate in `blocked` and wakes in the matching upstream event transaction; `needs_input`/`capability`/`transient` surface to a human. Repeated same-kind re-blocks auto-escalate to `triage`. | `reason` |
 | `kanban_heartbeat` | Signal liveness during long operations. Pure side-effect. | — |
 | `kanban_comment` | Append a durable note to the task thread. | `task_id`, `body` |
