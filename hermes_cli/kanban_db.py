@@ -835,6 +835,14 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
 # Data classes
 # ---------------------------------------------------------------------------
 
+def _parse_json_object(raw: Any) -> Optional[dict]:
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 @dataclass
 class Task:
     """In-memory view of a row from the ``tasks`` table."""
@@ -914,6 +922,11 @@ class Task:
     # Unblock-loop counter. See the column comment in SCHEMA_SQL and
     # ``BLOCK_RECURRENCE_LIMIT``. Reset only on successful completion.
     block_recurrences: int = 0
+    # Semantic completion result, separate from execution status.
+    outcome: Optional[str] = None
+    gate_type: Optional[str] = None
+    gate_payload: Optional[dict] = None
+    artifact_generation: Optional[int] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Task":
@@ -997,6 +1010,18 @@ class Task:
                 int(row["block_recurrences"])
                 if "block_recurrences" in keys and row["block_recurrences"] is not None
                 else 0
+            ),
+            outcome=row["outcome"] if "outcome" in keys else None,
+            gate_type=row["gate_type"] if "gate_type" in keys else None,
+            gate_payload=(
+                _parse_json_object(row["gate_payload"])
+                if "gate_payload" in keys and row["gate_payload"]
+                else None
+            ),
+            artifact_generation=(
+                int(row["artifact_generation"])
+                if "artifact_generation" in keys and row["artifact_generation"] is not None
+                else None
             ),
         )
 
@@ -1175,12 +1200,19 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    outcome              TEXT,
+    gate_type            TEXT,
+    gate_payload         TEXT,
+    artifact_generation  INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
     parent_id  TEXT NOT NULL,
     child_id   TEXT NOT NULL,
+    required_status TEXT,
+    required_outcomes TEXT,
+    required_artifact_generation INTEGER,
     PRIMARY KEY (parent_id, child_id)
 );
 
@@ -1986,6 +2018,31 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             "block_recurrences INTEGER NOT NULL DEFAULT 0",
         )
 
+    # Typed workflow metadata is nullable so historical tasks keep their
+    # legacy semantics. NULL link predicates are unconditional edges.
+    for name, definition in (
+        ("outcome", "outcome TEXT"),
+        ("gate_type", "gate_type TEXT"),
+        ("gate_payload", "gate_payload TEXT"),
+        ("artifact_generation", "artifact_generation INTEGER"),
+    ):
+        if name not in cols:
+            _add_column_if_missing(conn, "tasks", name, definition)
+    link_table_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_links'"
+    ).fetchone() is not None
+    link_cols = (
+        {row["name"] for row in conn.execute("PRAGMA table_info(task_links)")}
+        if link_table_exists else set()
+    )
+    for name, definition in (
+        ("required_status", "required_status TEXT"),
+        ("required_outcomes", "required_outcomes TEXT"),
+        ("required_artifact_generation", "required_artifact_generation INTEGER"),
+    ):
+        if link_table_exists and name not in link_cols:
+            _add_column_if_missing(conn, "task_links", name, definition)
+
     # Indexes over additive ``tasks`` columns must be created after the
     # columns exist. Keeping them in SCHEMA_SQL breaks legacy boards: SQLite
     # parses each statement in ``executescript`` against the live schema, so a
@@ -2601,7 +2658,7 @@ def create_task(
                             "(" + ",".join("?" * len(parents)) + ")",
                             parents,
                         ).fetchall()
-                        if any(r["status"] != "done" for r in rows):
+                        if any(r["status"] not in ("done", "archived") for r in rows):
                             task_status = "todo"
                 # Even in triage mode we still need to validate parent ids
                 # so the eventual link rows don't dangle.
@@ -2810,9 +2867,18 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
 # Links
 # ---------------------------------------------------------------------------
 
-def link_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
+def link_tasks(
+    conn: sqlite3.Connection,
+    parent_id: str,
+    child_id: str,
+    *,
+    required_status: Optional[str] = None,
+    required_outcomes: Optional[Iterable[str]] = None,
+    required_artifact_generation: Optional[int] = None,
+) -> None:
     if parent_id == child_id:
         raise ValueError("a task cannot depend on itself")
+    outcomes = [str(value).strip().lower() for value in (required_outcomes or ()) if str(value).strip()]
     with write_txn(conn):
         missing = _find_missing_parents(conn, [parent_id, child_id])
         if missing:
@@ -2822,22 +2888,62 @@ def link_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
                 f"linking {parent_id} -> {child_id} would create a cycle"
             )
         conn.execute(
-            "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
-            (parent_id, child_id),
+            "INSERT OR IGNORE INTO task_links "
+            "(parent_id, child_id, required_status, required_outcomes, required_artifact_generation) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                parent_id,
+                child_id,
+                required_status,
+                json.dumps(outcomes) if outcomes else None,
+                required_artifact_generation,
+            ),
         )
-        # If child was ready but parent is not yet done, demote child to todo.
-        parent_status = conn.execute(
-            "SELECT status FROM tasks WHERE id = ?", (parent_id,)
-        ).fetchone()["status"]
-        if parent_status != "done":
+        if not dependency_is_satisfied(conn, parent_id, child_id):
             conn.execute(
                 "UPDATE tasks SET status = 'todo' WHERE id = ? AND status = 'ready'",
                 (child_id,),
             )
         _append_event(
             conn, child_id, "linked",
-            {"parent": parent_id, "child": child_id},
+            {"parent": parent_id, "child": child_id, "conditional": bool(outcomes or required_status or required_artifact_generation is not None)},
         )
+
+
+def dependency_is_satisfied(
+    conn: sqlite3.Connection, parent_id: str, child_id: str,
+) -> bool:
+    """Return whether one parent edge satisfies its declared predicate."""
+    row = conn.execute(
+        """SELECT p.status, p.outcome, p.artifact_generation,
+                  l.required_status, l.required_outcomes,
+                  l.required_artifact_generation
+             FROM tasks p JOIN task_links l ON l.parent_id = p.id
+            WHERE p.id = ? AND l.child_id = ?""",
+        (parent_id, child_id),
+    ).fetchone()
+    if not row:
+        return False
+    if row["required_status"] is None:
+        status_ok = row["status"] in ("done", "archived")
+    else:
+        status_ok = row["status"] == row["required_status"]
+    if not status_ok:
+        return False
+    if row["required_outcomes"]:
+        try:
+            outcomes = {str(value).lower() for value in json.loads(row["required_outcomes"])}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return False
+        if (row["outcome"] or "").lower() not in outcomes:
+            return False
+    required_generation = row["required_artifact_generation"]
+    return required_generation is None or row["artifact_generation"] == required_generation
+
+
+def _all_dependencies_satisfied(conn: sqlite3.Connection, child_id: str) -> bool:
+    rows = conn.execute("SELECT parent_id FROM task_links WHERE child_id = ?", (child_id,)).fetchall()
+    return all(dependency_is_satisfied(conn, row["parent_id"], child_id) for row in rows)
 
 
 def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
@@ -3326,13 +3432,7 @@ def recompute_ready(
                 # legitimate exit (it emits ``"unblocked"`` which flips
                 # this predicate back).
                 continue
-            parents = conn.execute(
-                "SELECT t.status FROM tasks t "
-                "JOIN task_links l ON l.parent_id = t.id "
-                "WHERE l.child_id = ?",
-                (task_id,),
-            ).fetchall()
-            if all(p["status"] in ("done", "archived") for p in parents):
+            if _all_dependencies_satisfied(conn, task_id):
                 if cur_status == "blocked":
                     # Don't auto-recover tasks that have hit the
                     # circuit-breaker failure limit.  Without this
@@ -3393,13 +3493,7 @@ def claim_task(
         # 'todo' here — recompute_ready will re-promote when the parents
         # actually finish. See RCA at
         # kanban/boards/cookai/workspaces/t_a6acd07d/root-cause.md.
-        undone = conn.execute(
-            "SELECT 1 FROM task_links l "
-            "JOIN tasks p ON p.id = l.parent_id "
-            "WHERE l.child_id = ? AND p.status NOT IN ('done', 'archived') LIMIT 1",
-            (task_id,),
-        ).fetchone()
-        if undone:
+        if not _all_dependencies_satisfied(conn, task_id):
             conn.execute(
                 "UPDATE tasks SET status = 'todo' "
                 "WHERE id = ? AND status = 'ready'",
@@ -3407,7 +3501,7 @@ def claim_task(
             )
             _append_event(
                 conn, task_id, "claim_rejected",
-                {"reason": "parents_not_done"},
+                {"reason": "parents_not_satisfied"},
             )
             return None
         # Defensive: if a prior run somehow leaked (invariant violation from
@@ -3980,6 +4074,7 @@ def complete_task(
     task_id: str,
     *,
     result: Optional[str] = None,
+    outcome: Optional[str] = None,
     summary: Optional[str] = None,
     metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None,
@@ -4049,6 +4144,7 @@ def complete_task(
                 UPDATE tasks
                    SET status       = 'done',
                        result       = ?,
+                       outcome      = ?,
                        completed_at = ?,
                        claim_lock   = NULL,
                        claim_expires= NULL,
@@ -4058,7 +4154,7 @@ def complete_task(
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'blocked')
                 """,
-                (result, now, task_id),
+                (result, outcome, now, task_id),
             )
         else:
             cur = conn.execute(
@@ -4066,6 +4162,7 @@ def complete_task(
                 UPDATE tasks
                    SET status       = 'done',
                        result       = ?,
+                       outcome      = ?,
                        completed_at = ?,
                        claim_lock   = NULL,
                        claim_expires= NULL,
@@ -4076,7 +4173,7 @@ def complete_task(
                    AND status IN ('running', 'ready', 'blocked')
                    AND current_run_id = ?
                 """,
-                (result, now, task_id, int(expected_run_id)),
+                (result, outcome, now, task_id, int(expected_run_id)),
             )
         if cur.rowcount != 1:
             return False
@@ -4964,14 +5061,12 @@ def promote_task(
 
     if not force:
         parents = conn.execute(
-            "SELECT t.id, t.status FROM tasks t "
-            "JOIN task_links l ON l.parent_id = t.id "
-            "WHERE l.child_id = ?",
+            "SELECT parent_id FROM task_links WHERE child_id = ?",
             (task_id,),
         ).fetchall()
         unsatisfied = [
-            p["id"] for p in parents
-            if p["status"] not in ("done", "archived")
+            p["parent_id"] for p in parents
+            if not dependency_is_satisfied(conn, p["parent_id"], task_id)
         ]
         if unsatisfied:
             return False, (
@@ -5034,13 +5129,9 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         # if parents are still in progress the task must wait in 'todo'
         # until recompute_ready picks it up. RCA: Bug 2 at
         # kanban/boards/cookai/workspaces/t_a6acd07d/root-cause.md.
-        undone_parents = conn.execute(
-            "SELECT 1 FROM task_links l "
-            "JOIN tasks p ON p.id = l.parent_id "
-            "WHERE l.child_id = ? AND p.status != 'done' LIMIT 1",
-            (task_id,),
-        ).fetchone()
-        new_status = "todo" if undone_parents else "ready"
+        new_status = (
+            "ready" if _all_dependencies_satisfied(conn, task_id) else "todo"
+        )
         # NOTE: deliberately does NOT touch ``block_recurrences`` or
         # ``block_kind``. Resetting the recurrence counter on unblock is exactly
         # the amnesia that let a cron unblock → worker re-block loop run
