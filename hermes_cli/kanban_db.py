@@ -3135,6 +3135,45 @@ def _all_dependencies_satisfied(conn: sqlite3.Connection, child_id: str) -> bool
     return all(_dependency_row_is_satisfied(row) for row in _dependency_rows(conn, child_id))
 
 
+def _dependency_wait_is_wakeable(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Return whether a persisted dependency wait observed a new predicate."""
+    row = conn.execute(
+        "SELECT gate_payload FROM tasks WHERE id = ? AND gate_type = 'dependency'",
+        (task_id,),
+    ).fetchone()
+    if not row or not row["gate_payload"]:
+        return True
+    try:
+        payload = json.loads(row["gate_payload"])
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    watched_id = payload.get("wait_on_task_id")
+    if not isinstance(watched_id, str) or not watched_id:
+        return False
+    watched = conn.execute(
+        "SELECT status, outcome, artifact_generation FROM tasks WHERE id = ?",
+        (watched_id,),
+    ).fetchone()
+    if watched is None:
+        return False
+    if payload.get("required_status") and watched["status"] != payload["required_status"]:
+        return False
+    outcomes = payload.get("required_outcomes") or []
+    if outcomes and watched["outcome"] not in outcomes:
+        return False
+    generation = payload.get("required_artifact_generation")
+    if generation is not None and watched["artifact_generation"] != generation:
+        return False
+    latest = conn.execute(
+        "SELECT COALESCE(MAX(id), 0) AS revision FROM task_events "
+        "WHERE task_id = ? AND kind IN ('completed', 'artifact_updated', 'outcome_changed')",
+        (watched_id,),
+    ).fetchone()["revision"]
+    return int(latest) > int(payload.get("wait_on_event_id") or 0)
+
+
 def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
     """Return True if adding parent->child creates a cycle.
 
@@ -3616,10 +3655,23 @@ def recompute_ready(
             task_id = row["id"]
             cur_status = row["status"]
             if cur_status == "blocked" and _has_sticky_block(conn, task_id):
-                # Worker / operator asked for human review — do not
+                # worker / operator asked for human review — do not
                 # silently auto-recover.  ``unblock_task`` is the only
                 # legitimate exit (it emits ``"unblocked"`` which flips
                 # this predicate back).
+                continue
+            gate_row = conn.execute(
+                "SELECT gate_type FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if gate_row and gate_row["gate_type"] in {
+                "human_decision", "external_event", "capability", "clarification",
+            }:
+                continue
+            if (
+                gate_row
+                and gate_row["gate_type"] == "dependency"
+                and not _dependency_wait_is_wakeable(conn, task_id)
+            ):
                 continue
             if _all_dependencies_satisfied(conn, task_id):
                 if cur_status == "blocked":
@@ -4987,6 +5039,12 @@ def block_task(
     reason: Optional[str] = None,
     kind: Optional[str] = None,
     expected_run_id: Optional[int] = None,
+    wait_on_task_id: Optional[str] = None,
+    wait_on_event_id: Optional[int] = None,
+    wait_on_revision: Optional[int] = None,
+    required_status: Optional[str] = None,
+    required_outcomes: Optional[Iterable[str]] = None,
+    required_artifact_generation: Optional[int] = None,
 ) -> bool:
     """Transition ``running``/``ready`` → ``blocked`` (or route elsewhere).
 
@@ -5019,6 +5077,30 @@ def block_task(
         raise ValueError(
             f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None"
         )
+    wait_payload = None
+    if kind == "dependency" and wait_on_task_id:
+        required_status, normalized_outcomes, required_artifact_generation = (
+            _normalize_link_predicates(
+                required_status,
+                required_outcomes,
+                required_artifact_generation,
+            )
+        )
+        if wait_on_event_id is None:
+            event_row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS revision FROM task_events "
+                "WHERE task_id = ? AND kind IN ('completed', 'artifact_updated', 'outcome_changed')",
+                (wait_on_task_id,),
+            ).fetchone()
+            wait_on_event_id = int(event_row["revision"] or 0)
+        wait_payload = {
+            "wait_on_task_id": wait_on_task_id,
+            "wait_on_event_id": int(wait_on_event_id),
+            "wait_on_revision": wait_on_revision,
+            "required_status": required_status,
+            "required_outcomes": normalized_outcomes,
+            "required_artifact_generation": required_artifact_generation,
+        }
     routed_to = "blocked"
     recurrences = 0
     with write_txn(conn):
@@ -5048,12 +5130,14 @@ def block_task(
                        claim_lock    = NULL,
                        claim_expires = NULL,
                        worker_pid    = NULL,
-                       block_kind    = ?
+                       block_kind    = ?,
+                       gate_type     = 'dependency',
+                       gate_payload  = ?
                  WHERE id = ?
                    AND status IN ('running', 'ready')
                 """ + ("" if expected_run_id is None else " AND current_run_id = ?"),
-                (kind, task_id) if expected_run_id is None
-                else (kind, task_id, int(expected_run_id)),
+                (kind, json.dumps(wait_payload) if wait_payload is not None else None, task_id) if expected_run_id is None
+                else (kind, json.dumps(wait_payload) if wait_payload is not None else None, task_id, int(expected_run_id)),
             )
             if cur.rowcount != 1:
                 return False
@@ -5068,7 +5152,7 @@ def block_task(
                 )
             _append_event(
                 conn, task_id, "dependency_wait",
-                {"reason": reason, "kind": kind}, run_id=run_id,
+                {"reason": reason, "kind": kind, "gate": wait_payload}, run_id=run_id,
             )
             routed_to = "todo"
             _blocked_task = get_task(conn, task_id)
@@ -5182,6 +5266,16 @@ def block_task(
                 conn, task_id, "blocked",
                 {"reason": reason, "kind": kind, "recurrences": recurrences},
                 run_id=run_id,
+            )
+        if kind is not None:
+            gate_type = {
+                "needs_input": "human_decision",
+                "transient": "external_event",
+                "capability": "capability",
+            }[kind]
+            conn.execute(
+                "UPDATE tasks SET gate_type = ?, gate_payload = ? WHERE id = ?",
+                (gate_type, json.dumps({"reason": reason}), task_id),
             )
         _blocked_task = get_task(conn, task_id)
     _fire_kanban_lifecycle_hook(

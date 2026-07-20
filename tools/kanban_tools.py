@@ -718,6 +718,12 @@ def _handle_block(args: dict, **kw) -> str:
                 reason=reason,
                 kind=kind,
                 expected_run_id=_worker_run_id(tid),
+                wait_on_task_id=args.get("wait_on_task_id"),
+                wait_on_event_id=args.get("wait_on_event_id"),
+                wait_on_revision=args.get("wait_on_revision"),
+                required_status=args.get("required_status"),
+                required_outcomes=args.get("required_outcomes"),
+                required_artifact_generation=args.get("required_artifact_generation"),
             )
             if not ok:
                 return tool_error(
@@ -1324,6 +1330,32 @@ KANBAN_BLOCK_SCHEMA = {
                     "resumes automatically; the others surface to a human. "
                     "Omit only if none apply."
                 ),
+            },
+            "wait_on_task_id": {
+                "type": "string",
+                "description": "Watched upstream task id; required for dependency waits.",
+            },
+            "wait_on_event_id": {
+                "type": "integer",
+                "description": "Upstream event revision already observed by this wait.",
+            },
+            "wait_on_revision": {
+                "type": "integer",
+                "description": "Optional upstream artifact/revision fingerprint.",
+            },
+            "required_status": {
+                "type": "string",
+                "description": "Required upstream status, normally 'done'.",
+            },
+            "required_outcomes": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Accepted upstream semantic outcomes.",
+            },
+            "required_artifact_generation": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Required upstream artifact generation.",
             },
             "board": _board_schema_prop(),
         },
