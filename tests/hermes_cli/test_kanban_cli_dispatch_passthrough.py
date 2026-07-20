@@ -16,16 +16,22 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from hermes_cli import kanban_db as collected_kanban_db
+
 
 @pytest.fixture()
-def isolated_kanban_home(monkeypatch):
+def preserve_loaded_module_identity():
+    """Home isolation must not strand references imported during collection."""
+    yield
+    assert sys.modules.get("hermes_cli.kanban_db") is collected_kanban_db
+
+
+@pytest.fixture()
+def isolated_kanban_home(monkeypatch, preserve_loaded_module_identity):
     """Spin up a fresh HERMES_HOME with a clean kanban DB."""
     test_home = tempfile.mkdtemp(prefix="kanban_cli_passthrough_")
     os.makedirs(os.path.join(test_home, "profiles", "default"), exist_ok=True)
     monkeypatch.setenv("HERMES_HOME", test_home)
-    for mod in list(sys.modules.keys()):
-        if mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants":
-            del sys.modules[mod]
     yield test_home
 
 
