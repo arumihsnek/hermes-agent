@@ -101,6 +101,27 @@ _log = logging.getLogger(__name__)
 
 VALID_STATUSES = {"triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived"}
 VALID_INITIAL_STATUSES = {"running", "blocked"}
+VALID_TASK_OUTCOMES = frozenset(
+    {
+        "succeeded",
+        "accept",
+        "needs_changes",
+        "insufficient_evidence",
+        "cancelled",
+        "superseded",
+        "failed",
+    }
+)
+VALID_GATE_TYPES = frozenset(
+    {
+        "peer_review",
+        "human_decision",
+        "external_event",
+        "dependency",
+        "capability",
+        "clarification",
+    }
+)
 
 # Typed block reasons. Distinguishes the two fundamentally different things a
 # worker (or human) means by "blocked", so each can be routed differently
@@ -2464,6 +2485,8 @@ def create_task(
     session_id: Optional[str] = None,
     board: Optional[str] = None,
     project_id: Optional[str] = None,
+    gate_type: Optional[str] = None,
+    gate_payload: Optional[dict] = None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -2489,6 +2512,9 @@ def create_task(
     translation skill regardless of the profile's default config).
     """
     assignee = _canonical_assignee(assignee)
+    gate_type = _normalize_gate_type(gate_type, allow_none=True)
+    if gate_payload is not None and not isinstance(gate_payload, dict):
+        raise ValueError("gate_payload must be an object")
     if not title or not title.strip():
         raise ValueError("title is required")
     if initial_status not in VALID_INITIAL_STATUSES:
@@ -2692,8 +2718,9 @@ def create_task(
                         created_by, created_at, workspace_kind, workspace_path,
                         branch_name, project_id, tenant, idempotency_key,
                         max_runtime_seconds,
-                        skills, max_retries, goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        skills, max_retries, goal_mode, goal_max_turns, session_id,
+                        gate_type, gate_payload
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -2716,6 +2743,8 @@ def create_task(
                         1 if goal_mode else 0,
                         int(goal_max_turns) if goal_max_turns is not None else None,
                         session_id,
+                        gate_type,
+                        json.dumps(gate_payload) if gate_payload is not None else None,
                     ),
                 )
                 for pid in parents:
@@ -2867,6 +2896,94 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
 # Links
 # ---------------------------------------------------------------------------
 
+
+def _normalize_task_outcome(
+    value: Any,
+    *,
+    field_name: str = "outcome",
+    allow_none: bool = False,
+) -> Optional[str]:
+    if value is None and allow_none:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    normalized = value.strip().lower()
+    if normalized not in VALID_TASK_OUTCOMES:
+        raise ValueError(
+            f"{field_name} must be one of {sorted(VALID_TASK_OUTCOMES)}"
+        )
+    return normalized
+
+
+def _normalize_gate_type(
+    value: Any,
+    *,
+    allow_none: bool = False,
+) -> Optional[str]:
+    if value is None and allow_none:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("gate_type must be a string")
+    normalized = value.strip().lower()
+    if normalized not in VALID_GATE_TYPES:
+        raise ValueError(f"gate_type must be one of {sorted(VALID_GATE_TYPES)}")
+    return normalized
+
+
+def _normalize_link_predicates(
+    required_status: Any,
+    required_outcomes: Any,
+    required_artifact_generation: Any,
+) -> tuple[Optional[str], list[str], Optional[int]]:
+    normalized_status: Optional[str] = None
+    if required_status is not None:
+        if not isinstance(required_status, str):
+            raise ValueError("required_status must be a string")
+        normalized_status = required_status.strip().lower()
+        if normalized_status not in VALID_STATUSES:
+            raise ValueError(
+                f"required_status must be one of {sorted(VALID_STATUSES)}"
+            )
+
+    if isinstance(required_outcomes, (str, bytes)):
+        raise ValueError("required_outcomes must be a collection of outcomes")
+    if required_outcomes is None:
+        outcome_values: Iterable[Any] = ()
+    else:
+        try:
+            outcome_values = iter(required_outcomes)
+        except TypeError as exc:
+            raise ValueError(
+                "required_outcomes must be a collection of outcomes"
+            ) from exc
+    normalized_outcomes = sorted(
+        {
+            _normalize_task_outcome(value, field_name="required_outcomes entry")
+            for value in outcome_values
+        }
+    )
+
+    normalized_generation: Optional[int] = None
+    if required_artifact_generation is not None:
+        if (
+            isinstance(required_artifact_generation, bool)
+            or not isinstance(required_artifact_generation, int)
+            or required_artifact_generation < 0
+        ):
+            raise ValueError(
+                "required_artifact_generation must be a non-negative integer"
+            )
+        normalized_generation = required_artifact_generation
+
+    if (normalized_outcomes or normalized_generation is not None):
+        if normalized_status is None:
+            normalized_status = "done"
+        elif normalized_status != "done":
+            raise ValueError("conditional dependencies must require required_status='done'")
+
+    return normalized_status, normalized_outcomes, normalized_generation
+
+
 def link_tasks(
     conn: sqlite3.Connection,
     parent_id: str,
@@ -2878,7 +2995,14 @@ def link_tasks(
 ) -> None:
     if parent_id == child_id:
         raise ValueError("a task cannot depend on itself")
-    outcomes = [str(value).strip().lower() for value in (required_outcomes or ()) if str(value).strip()]
+    status, outcomes, generation = _normalize_link_predicates(
+        required_status, required_outcomes, required_artifact_generation
+    )
+    stored_predicates = (
+        status,
+        json.dumps(outcomes) if outcomes else None,
+        generation,
+    )
     with write_txn(conn):
         missing = _find_missing_parents(conn, [parent_id, child_id])
         if missing:
@@ -2887,63 +3011,128 @@ def link_tasks(
             raise ValueError(
                 f"linking {parent_id} -> {child_id} would create a cycle"
             )
-        conn.execute(
-            "INSERT OR IGNORE INTO task_links "
-            "(parent_id, child_id, required_status, required_outcomes, required_artifact_generation) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (
-                parent_id,
-                child_id,
-                required_status,
-                json.dumps(outcomes) if outcomes else None,
-                required_artifact_generation,
-            ),
-        )
+        existing = conn.execute(
+            "SELECT required_status, required_outcomes, "
+            "required_artifact_generation FROM task_links "
+            "WHERE parent_id = ? AND child_id = ?",
+            (parent_id, child_id),
+        ).fetchone()
+        if existing is not None:
+            existing_predicates = tuple(existing)
+            if existing_predicates != stored_predicates:
+                raise ValueError(
+                    f"link {parent_id} -> {child_id} already exists with "
+                    "different predicates"
+                )
+        else:
+            conn.execute(
+                "INSERT INTO task_links "
+                "(parent_id, child_id, required_status, required_outcomes, "
+                "required_artifact_generation) VALUES (?, ?, ?, ?, ?)",
+                (parent_id, child_id, *stored_predicates),
+            )
         if not dependency_is_satisfied(conn, parent_id, child_id):
             conn.execute(
                 "UPDATE tasks SET status = 'todo' WHERE id = ? AND status = 'ready'",
                 (child_id,),
             )
         _append_event(
-            conn, child_id, "linked",
-            {"parent": parent_id, "child": child_id, "conditional": bool(outcomes or required_status or required_artifact_generation is not None)},
+            conn,
+            child_id,
+            "linked",
+            {
+                "parent": parent_id,
+                "child": child_id,
+                "conditional": any(
+                    value is not None for value in stored_predicates
+                ),
+                "required_status": status,
+                "required_outcomes": outcomes or None,
+                "required_artifact_generation": generation,
+            },
         )
+
+
+def _dependency_row_is_satisfied(row: sqlite3.Row) -> bool:
+    required_status = row["required_status"]
+    conditional = (
+        row["required_outcomes"] is not None
+        or row["required_artifact_generation"] is not None
+    )
+    if required_status is None and conditional:
+        required_status = "done"
+    if required_status is None:
+        status_ok = str(row["status"]).strip().lower() in ("done", "archived")
+    else:
+        try:
+            normalized_status, _, _ = _normalize_link_predicates(
+                required_status, None, None
+            )
+        except ValueError:
+            return False
+        status_ok = str(row["status"]).strip().lower() == normalized_status
+    if not status_ok:
+        return False
+
+    raw_outcomes = row["required_outcomes"]
+    if raw_outcomes is not None:
+        try:
+            parsed_outcomes = json.loads(raw_outcomes)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return False
+        if not isinstance(parsed_outcomes, list) or not parsed_outcomes:
+            return False
+        try:
+            _, outcomes, _ = _normalize_link_predicates(
+                None, parsed_outcomes, None
+            )
+            parent_outcome = _normalize_task_outcome(row["outcome"])
+        except ValueError:
+            return False
+        if len(outcomes) != len(parsed_outcomes) or parent_outcome not in outcomes:
+            return False
+
+    required_generation = row["required_artifact_generation"]
+    if required_generation is None:
+        return True
+    if (
+        isinstance(required_generation, bool)
+        or not isinstance(required_generation, int)
+        or required_generation < 0
+    ):
+        return False
+    return row["artifact_generation"] == required_generation
+
+
+def _dependency_rows(
+    conn: sqlite3.Connection,
+    child_id: str,
+    *,
+    parent_id: Optional[str] = None,
+) -> list[sqlite3.Row]:
+    query = """SELECT l.parent_id, p.status, p.outcome,
+                      p.artifact_generation, l.required_status,
+                      l.required_outcomes, l.required_artifact_generation
+                 FROM task_links l
+                 LEFT JOIN tasks p ON p.id = l.parent_id
+                WHERE l.child_id = ?"""
+    params: tuple[Any, ...] = (child_id,)
+    if parent_id is not None:
+        query += " AND l.parent_id = ?"
+        params += (parent_id,)
+    return conn.execute(query, params).fetchall()
 
 
 def dependency_is_satisfied(
     conn: sqlite3.Connection, parent_id: str, child_id: str,
 ) -> bool:
     """Return whether one parent edge satisfies its declared predicate."""
-    row = conn.execute(
-        """SELECT p.status, p.outcome, p.artifact_generation,
-                  l.required_status, l.required_outcomes,
-                  l.required_artifact_generation
-             FROM tasks p JOIN task_links l ON l.parent_id = p.id
-            WHERE p.id = ? AND l.child_id = ?""",
-        (parent_id, child_id),
-    ).fetchone()
-    if not row:
-        return False
-    if row["required_status"] is None:
-        status_ok = row["status"] in ("done", "archived")
-    else:
-        status_ok = row["status"] == row["required_status"]
-    if not status_ok:
-        return False
-    if row["required_outcomes"]:
-        try:
-            outcomes = {str(value).lower() for value in json.loads(row["required_outcomes"])}
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return False
-        if (row["outcome"] or "").lower() not in outcomes:
-            return False
-    required_generation = row["required_artifact_generation"]
-    return required_generation is None or row["artifact_generation"] == required_generation
+    rows = _dependency_rows(conn, child_id, parent_id=parent_id)
+    return len(rows) == 1 and _dependency_row_is_satisfied(rows[0])
 
 
 def _all_dependencies_satisfied(conn: sqlite3.Connection, child_id: str) -> bool:
-    rows = conn.execute("SELECT parent_id FROM task_links WHERE child_id = ?", (child_id,)).fetchall()
-    return all(dependency_is_satisfied(conn, row["parent_id"], child_id) for row in rows)
+    return all(_dependency_row_is_satisfied(row) for row in _dependency_rows(conn, child_id))
 
 
 def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
@@ -4108,6 +4297,7 @@ def complete_task(
     ``suspected_hallucinated_references`` event. This pass is advisory
     and never blocks.
     """
+    outcome = _normalize_task_outcome(outcome, allow_none=True)
     now = int(time.time())
 
     # Gate: verify created_cards BEFORE the main write txn. A rejected
@@ -5060,13 +5250,10 @@ def promote_task(
         )
 
     if not force:
-        parents = conn.execute(
-            "SELECT parent_id FROM task_links WHERE child_id = ?",
-            (task_id,),
-        ).fetchall()
         unsatisfied = [
-            p["parent_id"] for p in parents
-            if not dependency_is_satisfied(conn, p["parent_id"], task_id)
+            row["parent_id"]
+            for row in _dependency_rows(conn, task_id)
+            if not _dependency_row_is_satisfied(row)
         ]
         if unsatisfied:
             return False, (

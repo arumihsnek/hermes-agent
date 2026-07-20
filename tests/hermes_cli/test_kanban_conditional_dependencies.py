@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -76,4 +77,150 @@ def test_unblock_task_obeys_conditional_dependency(kanban_home):
         kb.complete_task(conn, parent, outcome="needs_changes")
         conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (child,))
         assert kb.unblock_task(conn, child)
+        assert kb.get_task(conn, child).status == "todo"
+
+
+def test_relink_with_different_predicates_fails_closed(kanban_home):
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="review")
+        child = kb.create_task(conn, title="integrate")
+        kb.link_tasks(conn, parent, child)
+
+        with pytest.raises(ValueError, match="already exists with different predicates"):
+            kb.link_tasks(conn, parent, child, required_outcomes=["accept"])
+
+        edge = conn.execute(
+            "SELECT required_status, required_outcomes, "
+            "required_artifact_generation FROM task_links "
+            "WHERE parent_id = ? AND child_id = ?",
+            (parent, child),
+        ).fetchone()
+        assert tuple(edge) == (None, None, None)
+        events = [
+            event for event in kb.list_events(conn, child)
+            if event.kind == "linked"
+        ]
+        assert len(events) == 1
+        assert events[0].payload["conditional"] is False
+
+
+def test_identical_normalized_relink_is_idempotent(kanban_home):
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="review")
+        child = kb.create_task(conn, title="integrate")
+        kb.link_tasks(
+            conn,
+            parent,
+            child,
+            required_status=" DONE ",
+            required_outcomes=[" Accept ", "NEEDS_CHANGES"],
+            required_artifact_generation=0,
+        )
+        kb.link_tasks(
+            conn,
+            parent,
+            child,
+            required_status="done",
+            required_outcomes=["accept", "needs_changes"],
+            required_artifact_generation=0,
+        )
+
+        edge = conn.execute(
+            "SELECT required_status, required_outcomes, "
+            "required_artifact_generation FROM task_links "
+            "WHERE parent_id = ? AND child_id = ?",
+            (parent, child),
+        ).fetchone()
+        assert edge["required_status"] == "done"
+        assert json.loads(edge["required_outcomes"]) == ["accept", "needs_changes"]
+        assert edge["required_artifact_generation"] == 0
+        linked = [
+            event for event in kb.list_events(conn, child)
+            if event.kind == "linked"
+        ]
+        assert all(event.payload["conditional"] is True for event in linked)
+
+
+@pytest.mark.parametrize("required_outcomes", ["accept", b"accept"])
+def test_link_rejects_scalar_required_outcomes(kanban_home, required_outcomes):
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="review")
+        child = kb.create_task(conn, title="integrate")
+        with pytest.raises(ValueError, match="required_outcomes"):
+            kb.link_tasks(conn, parent, child, required_outcomes=required_outcomes)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("required_status", ""),
+        ("required_status", "unknown"),
+        ("required_status", 7),
+        ("required_outcomes", [""]),
+        ("required_outcomes", ["unknown"]),
+        ("required_outcomes", [7]),
+        ("required_artifact_generation", True),
+        ("required_artifact_generation", 1.5),
+        ("required_artifact_generation", -1),
+    ],
+)
+def test_link_rejects_invalid_predicates(kanban_home, field, value):
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="review")
+        child = kb.create_task(conn, title="integrate")
+        with pytest.raises(ValueError, match=field):
+            kb.link_tasks(conn, parent, child, **{field: value})
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "not-json",
+        '{"accept": false}',
+        '"accept"',
+        "[]",
+        '["accept", 7]',
+        '["accept", ""]',
+        '["accept", "unknown"]',
+    ],
+)
+def test_dependency_fails_closed_for_malformed_stored_outcomes(
+    kanban_home, stored,
+):
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="review")
+        child = kb.create_task(conn, title="integrate")
+        kb.link_tasks(conn, parent, child, required_outcomes=["accept"])
+        kb.complete_task(conn, parent, outcome="accept")
+        conn.execute(
+            "UPDATE task_links SET required_outcomes = ? "
+            "WHERE parent_id = ? AND child_id = ?",
+            (stored, parent, child),
+        )
+        assert not kb.dependency_is_satisfied(conn, parent, child)
+
+
+def test_dependency_normalizes_stored_parent_outcome(kanban_home):
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="review")
+        child = kb.create_task(conn, title="integrate")
+        kb.link_tasks(conn, parent, child, required_outcomes=["accept"])
+        kb.complete_task(conn, parent, outcome="accept")
+        conn.execute(
+            "UPDATE tasks SET outcome = '  AcCePt  ' WHERE id = ?",
+            (parent,),
+        )
+        assert kb.dependency_is_satisfied(conn, parent, child)
+
+
+def test_joined_dependency_fetch_fails_closed_for_dangling_edge(kanban_home):
+    with kb.connect() as conn:
+        child = kb.create_task(conn, title="integrate")
+        conn.execute(
+            "INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)",
+            ("t_missing", child),
+        )
+        conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (child,))
+
+        assert kb.recompute_ready(conn) == 0
         assert kb.get_task(conn, child).status == "todo"

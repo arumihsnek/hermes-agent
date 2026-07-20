@@ -34,7 +34,11 @@ def test_legacy_db_migrates_nullable_outcome_and_gate_fields(tmp_path):
                                 PRIMARY KEY (parent_id, child_id));
         INSERT INTO tasks (
             id, title, status, priority, created_at, workspace_kind
-        ) VALUES ('legacy', 'unchanged', 'done', 7, 123, 'scratch');
+        ) VALUES
+            ('legacy', 'unchanged', 'done', 7, 123, 'scratch'),
+            ('legacy-child', 'dependent', 'todo', 3, 124, 'scratch');
+        INSERT INTO task_links (parent_id, child_id)
+        VALUES ('legacy', 'legacy-child');
         """
     )
     conn.commit()
@@ -53,6 +57,14 @@ def test_legacy_db_migrates_nullable_outcome_and_gate_fields(tmp_path):
         assert legacy["gate_type"] is None
         assert legacy["gate_payload"] is None
         assert legacy["artifact_generation"] is None
+        legacy_link = migrated.execute(
+            "SELECT * FROM task_links WHERE parent_id = 'legacy' "
+            "AND child_id = 'legacy-child'"
+        ).fetchone()
+        assert legacy_link is not None
+        assert legacy_link["required_status"] is None
+        assert legacy_link["required_outcomes"] is None
+        assert legacy_link["required_artifact_generation"] is None
 
 
 def test_done_needs_changes_does_not_satisfy_accept_edge(kanban_home):
@@ -111,3 +123,49 @@ def test_legacy_unconditional_edge_accepts_archived(kanban_home):
         kb.link_tasks(conn, parent, child)
         assert kb.dependency_is_satisfied(conn, parent, child)
         assert kb.get_task(conn, child).status == "ready"
+
+
+def test_conditional_edge_requires_done_not_archived(kanban_home):
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="review")
+        child = kb.create_task(conn, title="integrate")
+        kb.link_tasks(conn, parent, child, required_outcomes=["accept"])
+        kb.complete_task(conn, parent, outcome="accept")
+        conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (parent,))
+        assert not kb.dependency_is_satisfied(conn, parent, child)
+
+
+@pytest.mark.parametrize("gate_type", ["", "unknown", 7, True])
+def test_create_task_rejects_invalid_gate_type(kanban_home, gate_type):
+    with kb.connect() as conn:
+        with pytest.raises(ValueError, match="gate_type"):
+            kb.create_task(conn, title="gated", gate_type=gate_type)
+
+
+def test_create_task_normalizes_gate_type(kanban_home):
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="gated", gate_type=" HUMAN_DECISION ")
+        assert kb.get_task(conn, task_id).gate_type == "human_decision"
+
+
+def test_complete_task_normalizes_outcome(kanban_home):
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="review")
+        assert kb.complete_task(conn, task_id, outcome="  NeEdS_ChAnGeS  ")
+        assert kb.get_task(conn, task_id).outcome == "needs_changes"
+
+
+@pytest.mark.parametrize("outcome", ["", "   ", "unknown", 7, True])
+def test_complete_task_rejects_invalid_outcome(kanban_home, outcome):
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="review")
+        with pytest.raises(ValueError, match="outcome"):
+            kb.complete_task(conn, task_id, outcome=outcome)
+        assert kb.get_task(conn, task_id).status == "ready"
+
+
+def test_complete_task_preserves_none_outcome_compatibility(kanban_home):
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="legacy completion")
+        assert kb.complete_task(conn, task_id)
+        assert kb.get_task(conn, task_id).outcome is None
