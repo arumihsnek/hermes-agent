@@ -5425,10 +5425,12 @@ def create_review_task(
             _append_event(conn, source_task_id, "review_generation_limit", {"generation": generation, "limit": limit})
         return None
     existing = conn.execute(
-        "SELECT id FROM tasks WHERE review_of_task_id=? AND review_generation=? AND artifact_ref=? AND status NOT IN ('archived','done') LIMIT 1",
+        "SELECT id FROM tasks WHERE review_of_task_id=? AND review_generation=? AND artifact_ref=? LIMIT 1",
         (source_task_id, generation, ref),
     ).fetchone()
     if existing:
+        # The immutable handoff identity is permanent. Returning an existing
+        # terminal/archived audit row must never reactivate it.
         return existing["id"]
     body = json.dumps(frozen, ensure_ascii=False, sort_keys=True)
     review_id = create_task(

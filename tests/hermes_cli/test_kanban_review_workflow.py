@@ -452,15 +452,22 @@ def test_completed_review_closes_claim_and_run(board):
 
 
 def test_completed_review_cannot_be_reopened(board):
-    """A completed (done) review must return False on a second
-    complete_review_task call — the replay guard."""
+    """A completed immutable handoff remains terminal on both completion
+    replay and create-review replay."""
     source = kb.create_task(board, title="implement", assignee="coder")
+    handoff = _handoff(source)
     review = kb.create_review_task(
-        board, source, handoff=_handoff(source), reviewer_profile="reviewer",
+        board, source, handoff=handoff, reviewer_profile="reviewer",
     )
     assert kb.complete_review_task(board, review, verdict="ACCEPT")
-    # Second call must return False
+    # Second completion must return False.
     assert not kb.complete_review_task(board, review, verdict="ACCEPT")
+    # Re-submitting the same immutable handoff must return the audit row
+    # without changing its terminal lifecycle state.
+    assert kb.create_review_task(
+        board, source, handoff=handoff, reviewer_profile="reviewer",
+    ) == review
+    assert kb.get_task(board, review).status == "done"
 
 
 def test_archived_review_cannot_be_completed(board):
