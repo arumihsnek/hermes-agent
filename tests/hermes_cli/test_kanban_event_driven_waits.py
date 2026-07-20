@@ -356,12 +356,14 @@ def test_dependency_wait_tool_schema_uses_canonical_wait_for_only() -> None:
     properties = KANBAN_BLOCK_SCHEMA["parameters"]["properties"]
     assert "wait_for" in properties
     assert properties["wait_for"]["type"] == "array"
+    wait_properties = properties["wait_for"]["items"]["properties"]
     assert {
         "task_id",
         "required_status",
         "required_outcomes",
         "required_artifact_generation",
-    } <= set(properties["wait_for"]["items"]["properties"])
+    } <= set(wait_properties)
+    assert "wait_on_revision" not in wait_properties
     assert {
         "wait_on_task_id",
         "wait_on_event_id",

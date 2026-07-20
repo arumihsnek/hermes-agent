@@ -1356,11 +1356,6 @@ KANBAN_BLOCK_SCHEMA = {
                             "minimum": 0,
                             "description": "Required upstream artifact generation.",
                         },
-                        "wait_on_revision": {
-                            "type": "integer",
-                            "minimum": 0,
-                            "description": "Minimum upstream event revision required to wake.",
-                        },
                     },
                     "required": ["task_id"],
                 },
