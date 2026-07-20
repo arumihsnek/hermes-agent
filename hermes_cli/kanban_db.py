@@ -952,6 +952,10 @@ class Task:
     review_generation: Optional[int] = None
     verdict: Optional[str] = None
     review_payload: Optional[dict] = None
+    # Tracked decomposition metadata
+    decomposition_generation: int = 0
+    root_spec_hash: Optional[str] = None
+    superseded_by: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Task":
@@ -1059,6 +1063,13 @@ class Task:
                 _parse_json_object(row["review_payload"])
                 if "review_payload" in keys and row["review_payload"] else None
             ),
+            decomposition_generation=(
+                int(row["decomposition_generation"])
+                if "decomposition_generation" in keys and row["decomposition_generation"] is not None
+                else 0
+            ),
+            root_spec_hash=row["root_spec_hash"] if "root_spec_hash" in keys else None,
+            superseded_by=row["superseded_by"] if "superseded_by" in keys else None,
         )
 
 
@@ -1245,7 +1256,17 @@ CREATE TABLE IF NOT EXISTS tasks (
     artifact_ref         TEXT,
     review_generation    INTEGER,
     verdict              TEXT,
-    review_payload       TEXT
+    review_payload       TEXT,
+    -- Decomposition generation. 0 = never decomposed. Incremented
+    -- atomically when decompose_triage_task creates a new DAG from
+    -- this root spec. Used to detect stale supersede attempts.
+    decomposition_generation INTEGER NOT NULL DEFAULT 0,
+    -- Hash of (title + body) of the root spec at decomposition time.
+    -- Used to detect duplicate/overlapping active goal roots.
+    root_spec_hash       TEXT,
+    -- When this task's decomposition has been superseded, the id of the
+    -- replacement root's decomposition. Set during supersede/re-decompose.
+    superseded_by        TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -2093,6 +2114,9 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         ("review_generation", "review_generation INTEGER"),
         ("verdict", "verdict TEXT"),
         ("review_payload", "review_payload TEXT"),
+        ("decomposition_generation", "decomposition_generation INTEGER NOT NULL DEFAULT 0"),
+        ("root_spec_hash", "root_spec_hash TEXT"),
+        ("superseded_by", "superseded_by TEXT"),
     ):
         if name not in cols:
             _add_column_if_missing(conn, "tasks", name, definition)
@@ -2519,6 +2543,23 @@ def _claimer_id() -> str:
 # Task creation / mutation
 # ---------------------------------------------------------------------------
 
+def _creation_preflight_workspace(
+    workspace_kind: str,
+    workspace_path: Optional[str],
+) -> None:
+    """Validate workspace parameters at task-creation time.
+
+    Raises ValueError when the workspace would fail at dispatch time,
+    so invalid input is caught before any DB rows are created.
+    This mirrors the checks in ``resolve_workspace()``, which runs
+    at claim time as a final invariant.
+    """
+    from hermes_cli.kanban_preflight import validate_workspace_preflight
+    result = validate_workspace_preflight(workspace_kind, workspace_path)
+    if not result.ok:
+        raise ValueError("; ".join(result.errors))
+
+
 def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     """Lowercase-assignee normalization for Kanban rows (dashboard/CLI parity)."""
     if assignee is None:
@@ -2726,6 +2767,15 @@ def create_task(
         board_default = board_meta.get("default_workdir")
         if board_default:
             workspace_path = str(board_default)
+
+    # Preflight: validate workspace parameters before touching the DB.
+    # This prevents invalid (relative, non-existent) workspaces from
+    # being committed.  The dispatcher also validates at claim time, but
+    # catching bad input early saves a wasted task row + retry budget.
+    # Skip preflight for project-linked worktrees where workspace_path
+    # will be computed inside the write_txn (needs task_id).
+    if not project_repo:
+        _creation_preflight_workspace(workspace_kind, workspace_path)
 
     # Retry once on the extremely unlikely id collision.
     for attempt in range(2):
@@ -6166,6 +6216,114 @@ def specify_triage_task(
     return True
 
 
+# ---------------------------------------------------------------------------
+# Decomposition idempotency helpers
+# ---------------------------------------------------------------------------
+
+def _compute_root_spec_hash(title: str, body: Optional[str]) -> str:
+    """Compute a deterministic hash of the root specification.
+
+    Used to detect duplicate/overlapping active goal roots so the same
+    spec cannot be decomposed into multiple active DAGs.
+    """
+    raw = f"title={title.strip()}|body={body or ''}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _is_vague_plan(title: str, body: Optional[str]) -> bool:
+    """Heuristic: return True when the task title/body looks like a vague
+    plan with no canonical plan/issue/artifact reference.
+
+    Vague patterns commonly seen on real boards:
+      - 'finish the plan', 'terminar el plan', 'do stuff', 'figure it out'
+      - Empty or very short body
+      - Title shorter than 8 chars with no plan/issue/ticket reference
+    """
+    lower_title = (title or "").strip().lower()
+    lower_body = (body or "").strip().lower()
+
+    # Explicit canonical references: linked plans, issues, PRs, artifacts
+    has_canonical_ref = any(
+        marker in lower_title or marker in lower_body
+        for marker in ("plan:", "issue:", "ref:", "artifact:", "spec:", "docs:", "link:")
+    )
+
+    # Check for vague common patterns
+    vague_titles = {"finish the plan", "terminar el plan", "do stuff",
+                    "figure it out", "work", "task", "todo", "fix things"}
+    is_empty_body = not lower_body
+    # Titles explicitly in the vague set are always vague regardless of body.
+    # Short titles (< 8 chars, no canonical reference) are only vague when
+    # the body is also empty — otherwise a title like "Feature" with body
+    # "Add login page" is a valid, scoped task.
+    is_vague_title = lower_title in vague_titles or (
+        len(lower_title) < 8 and not has_canonical_ref and is_empty_body
+    )
+    no_artifact_ref = not has_canonical_ref
+
+    return (is_vague_title and is_empty_body) or (is_vague_title and no_artifact_ref)
+
+
+def list_triage_tasks_without_gate(
+    conn: sqlite3.Connection,
+    *,
+    tenant: Optional[str] = None,
+) -> list[Task]:
+    """Return triage tasks that have NO typed gate (gate_type IS NULL).
+
+    These are the only triage tasks eligible for auto-decomposition.
+    Tasks with typed gates (peer_review, human_decision, capability,
+    clarification, external_event, dependency) must be handled by their
+    respective workflows and never enter the auto-decomposer.
+
+    When ``tenant`` is provided, only tasks matching that tenant are
+    returned.
+    """
+    sql = "SELECT * FROM tasks WHERE status = 'triage' AND gate_type IS NULL"
+    params: list[Any] = []
+    if tenant is not None:
+        sql += " AND tenant = ?"
+        params.append(tenant)
+    sql += " ORDER BY created_at ASC"
+    rows = conn.execute(sql, params).fetchall()
+    return [Task.from_row(r) for r in rows]
+
+
+def _find_active_decomposition_for_spec(
+    conn: sqlite3.Connection,
+    root_hash: str,
+    *,
+    exclude_task_id: Optional[str] = None,
+) -> Optional[str]:
+    """Return the task id of an active (non-done, non-archived) task whose
+    ``root_spec_hash`` matches and that has been decomposed (decomposition_generation > 0).
+
+    Returns None when no active duplicate decomposition is found.
+    """
+    if exclude_task_id:
+        row = conn.execute(
+            "SELECT id FROM tasks"
+            " WHERE root_spec_hash = ? AND decomposition_generation > 0"
+            " AND status NOT IN ('done', 'archived') AND id != ?"
+            " ORDER BY created_at ASC LIMIT 1",
+            (root_hash, exclude_task_id),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT id FROM tasks"
+            " WHERE root_spec_hash = ? AND decomposition_generation > 0"
+            " AND status NOT IN ('done', 'archived')"
+            " ORDER BY created_at ASC LIMIT 1",
+            (root_hash,),
+        ).fetchone()
+    return row["id"] if row else None
+
+
+# ---------------------------------------------------------------------------
+# decompose_triage_task
+# ---------------------------------------------------------------------------
+
+
 def decompose_triage_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -6174,6 +6332,7 @@ def decompose_triage_task(
     children: list[dict],
     author: Optional[str] = None,
     auto_promote: bool = True,
+    supersede_generation: Optional[int] = None,
 ) -> Optional[list[str]]:
     """Fan a triage task out into child tasks and promote the root to ``todo``.
 
@@ -6191,11 +6350,18 @@ def decompose_triage_task(
             "parents": [0, 2],                 # indices into this same children list
         }
 
+    ``supersede_generation``, when provided, marks the previous decomposition
+    generation as superseded and advances to generation+1.  Must match the
+    root's current ``decomposition_generation`` or the call returns None.
+
     Returns the list of created child task ids (in input order) on
     success. Returns ``None`` when:
       - The root task does not exist
       - The root task is not in ``triage``
       - A cycle would result (caller built a bad graph)
+      - The root spec is already actively decomposed (duplicate detection)
+      - The root has a vague plan with no canonical reference
+      - ``supersede_generation`` provided but doesn't match current generation
 
     Validation of titles/assignees happens inside the same write_txn as
     the inserts so a malformed entry aborts the whole decomposition
@@ -6205,6 +6371,70 @@ def decompose_triage_task(
         return None
     if root_assignee is not None:
         root_assignee = _canonical_assignee(root_assignee)
+
+    # --- Idempotency: read the root before any validation ---
+    data_row = conn.execute(
+        "SELECT id, status, title, body, tenant, workspace_kind, workspace_path,"
+        " decomposition_generation"
+        " FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if data_row is None:
+        return None
+    if data_row["status"] != "triage":
+        # When superseding, also accept 'todo' status (root was already
+        # decomposed and moved out of triage).
+        if supersede_generation is None or data_row["status"] != "todo":
+            return None
+
+    root_title = data_row["title"] or ""
+    root_body = data_row["body"]
+    current_gen = data_row["decomposition_generation"] or 0
+
+    # --- Vague plan detection: set clarification gate, create no children ---
+    if _is_vague_plan(root_title, root_body):
+        set_task_gate(
+            conn, task_id, "clarification",
+            {
+                "reason": (
+                    "No canonical plan/issue/artifact reference found. "
+                    "Please link a specification document or describe the scope."
+                ),
+            },
+        )
+        _append_event(conn, task_id, "vague_plan", {
+            "title": (root_title[:197] + "...") if len(root_title) > 200 else root_title,
+        })
+        return None
+
+    # --- Root spec hash computation and duplicate detection ---
+    root_hash = _compute_root_spec_hash(root_title, root_body)
+    existing = _find_active_decomposition_for_spec(
+        conn, root_hash, exclude_task_id=task_id,
+    )
+    if existing is not None:
+        _append_event(conn, task_id, "duplicate_root_detected", {
+            "root_hash": root_hash,
+            "existing_task_id": existing,
+        })
+        return None
+
+    # --- Supersession guard ---
+    if supersede_generation is not None:
+        if supersede_generation != current_gen:
+            _append_event(conn, task_id, "supersede_generation_mismatch", {
+                "provided": supersede_generation,
+                "current": current_gen,
+            })
+            return None
+        # Decompose was already done before; we're accepting a supersede.
+        # Current gen matches, so we'll advance below.
+    elif current_gen > 0:
+        # Already decomposed, and no supersede_generation provided — reject.
+        _append_event(conn, task_id, "supersede_required", {
+            "decomposition_generation": current_gen,
+        })
+        return None
 
     # Pre-validate the children list shape outside the txn. Cheap checks
     # that don't need DB access. Bad input aborts before we touch the DB.
@@ -6248,6 +6478,45 @@ def decompose_triage_task(
     if _seen != len(children):
         raise ValueError("cyclic dependency detected in decomposed children list")
 
+    # Preflight: validate children workspace parameters before touching
+    # the DB.  Each child inherits the root's workspace unless it overrides
+    # workspace_kind/workspace_path.  Bad workspace parameters (relative
+    # paths, non-existent git repos) are caught here so no rows are written
+    # for an invalid graph.
+    from hermes_cli.kanban_preflight import validate_workspace_preflight
+    for idx, child in enumerate(children):
+        child_ws_kind = child.get("workspace_kind") or "scratch"
+        child_ws_path = child.get("workspace_path")
+        # When the child inherits the root path but the root is scratch
+        # (no path), skip preflight — the inherited workspace is valid by
+        # definition.
+        if child_ws_kind == "scratch":
+            continue
+        ws_result = validate_workspace_preflight(
+            child_ws_kind, child_ws_path,
+        )
+        if not ws_result.ok:
+            raise ValueError(
+                f"child[{idx}] workspace validation failed: "
+                + "; ".join(ws_result.errors)
+            )
+
+    # --- Capability-aware child contract validation ---
+    # Validate assignees before the write_txn. Non-existent profiles are
+    # caught here rather than silently routed to the default assignee.
+    # Only catch genuinely invalid names (not just profiles that differ
+    # from the valid_names set, since normalize already handles fallback).
+    for idx, child in enumerate(children):
+        assignee_val = child.get("assignee")
+        if isinstance(assignee_val, str) and assignee_val.strip():
+            candidate = assignee_val.strip()
+            # If the profile is empty/none after canonicalization it's fine,
+            # but an explicitly invalid profile name should be raised.
+            if candidate and not _canonical_assignee(candidate):
+                raise ValueError(
+                    f"child[{idx}] assignee {candidate!r} is not a valid profile name"
+                )
+
     # We do the full decomposition in a SINGLE write_txn so it's
     # atomic: either every child is created AND the root flips to
     # ``todo``, or nothing changes. We deliberately do NOT call any
@@ -6257,7 +6526,9 @@ def decompose_triage_task(
     # _append_event calls.
     now = int(time.time())
     child_ids: list[str] = []
+    new_generation = current_gen + 1
     with write_txn(conn):
+        # Re-read under lock to ensure status hasn't changed since pre-checks.
         root_row = conn.execute(
             "SELECT id, status, tenant, workspace_kind, workspace_path "
             "FROM tasks WHERE id = ?",
@@ -6266,7 +6537,9 @@ def decompose_triage_task(
         if root_row is None:
             return None
         if root_row["status"] != "triage":
-            return None
+            # Supersede path: root may already be in 'todo' from previous decompose.
+            if supersede_generation is None or root_row["status"] != "todo":
+                return None
         tenant = root_row["tenant"]
         # Children inherit the root's workspace by default so a fan-out
         # of a code-gen task lands in the parent's project dir/worktree
@@ -6274,6 +6547,22 @@ def decompose_triage_task(
         # override with its own 'workspace_kind' / 'workspace_path'.
         root_ws_kind = root_row["workspace_kind"] or "scratch"
         root_ws_path = root_row["workspace_path"]
+
+        # When superseding, archive the previous generation's children.
+        if supersede_generation is not None and current_gen > 0:
+            # Children are linked as parents of the root: (parent_id=child, child_id=root).
+            old_child_rows = conn.execute(
+                "SELECT parent_id AS old_cid FROM task_links WHERE child_id = ?",
+                (task_id,),
+            ).fetchall()
+            for old_row in old_child_rows:
+                ocid = old_row[0]  # parent_id is the first column
+                if ocid:
+                    conn.execute(
+                        "UPDATE tasks SET status = 'archived', superseded_by = ?"
+                        " WHERE id = ? AND status NOT IN ('archived', 'done')",
+                        (task_id, ocid),
+                    )
 
         # Create children. Status is 'todo' regardless of parents — we
         # link them under the root AFTER creation so the dispatcher
@@ -6345,9 +6634,15 @@ def decompose_triage_task(
                 (cid, task_id),
             )
 
-        # Flip the root: triage -> todo, set assignee to the orchestrator.
-        sets = ["status = 'todo'"]
-        params: list[Any] = []
+        # Flip the root: triage -> todo, set assignee to the orchestrator,
+        # record decomposition metadata.
+        # When superseding (root already in 'todo'), skip status flip.
+        root_status = root_row["status"]
+        sets = ["decomposition_generation = ?",
+                "root_spec_hash = ?"]
+        params: list[Any] = [new_generation, root_hash]
+        if root_status == "triage":
+            sets.insert(0, "status = 'todo'")
         if root_assignee is not None:
             sets.append("assignee = ?")
             params.append(root_assignee)
@@ -6371,12 +6666,17 @@ def decompose_triage_task(
                     now,
                 ),
             )
+        event_payload: dict[str, Any] = {
+            "child_ids": child_ids,
+            "root_assignee": root_assignee,
+            "decomposition_generation": new_generation,
+            "root_spec_hash": root_hash,
+        }
+        if supersede_generation is not None:
+            event_payload["superseded_generation"] = supersede_generation
         _append_event(
             conn, task_id, "decomposed",
-            {
-                "child_ids": child_ids,
-                "root_assignee": root_assignee,
-            },
+            event_payload,
         )
 
     # Outside the write_txn: promote parent-free children to 'ready'

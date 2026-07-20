@@ -252,7 +252,7 @@ def test_decompose_fanout_false_invalid_llm_assignee_uses_default(kanban_home):
 
 def test_decompose_unknown_assignee_falls_back_to_default(kanban_home):
     with kb.connect() as conn:
-        tid = kb.create_task(conn, title="x", triage=True)
+        tid = kb.create_task(conn, title="Database migration work", body="Migrate from MySQL to PostgreSQL", triage=True)
 
     # Roster only has 'orchestrator' and 'fallback'; LLM picks 'made_up'.
     llm_payload = jsonlib.dumps({

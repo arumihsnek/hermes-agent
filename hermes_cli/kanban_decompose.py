@@ -466,12 +466,15 @@ def decompose_task(
 
 
 def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:
-    """Return task ids currently in the triage column."""
+    """Return task ids currently in the triage column without typed gates.
+
+    Only triage tasks with no typed gate (gate_type IS NULL) are eligible
+    for auto-decomposition.  Tasks with peer_review, human_decision,
+    capability, clarification, external_event, or dependency gates must
+    be handled by their respective workflows.
+    """
     with kb.connect_closing() as conn:
-        rows = kb.list_tasks(
-            conn,
-            status="triage",
-            tenant=tenant,
-            limit=1000,
+        tasks = kb.list_triage_tasks_without_gate(
+            conn, tenant=tenant,
         )
-    return [row.id for row in rows]
+    return [t.id for t in tasks]

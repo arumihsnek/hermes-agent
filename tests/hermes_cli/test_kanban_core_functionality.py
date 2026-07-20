@@ -2597,20 +2597,22 @@ def test_cli_show_clamps_negative_elapsed(kanban_home):
 def test_resolve_workspace_rejects_relative_dir_path(kanban_home):
     """dir: workspace_path must be absolute. A relative path like
     '../../../tmp/attacker' would be resolved against the dispatcher's
-    CWD — a confused-deputy escape vector."""
+    CWD — a confused-deputy escape vector. Preflight now catches this
+    at creation time (zero rows committed)."""
     conn = kb.connect()
     try:
-        tid = kb.create_task(
-            conn, title="path-trav", assignee="worker",
-            workspace_kind="dir",
-            workspace_path="../../../tmp/attacker",
+        with pytest.raises(ValueError, match=r"non-absolute|absolute path"):
+            kb.create_task(
+                conn, title="path-trav", assignee="worker",
+                workspace_kind="dir",
+                workspace_path="../../../tmp/attacker",
+            )
+        # Verify no task row was created.
+        all_tasks = conn.execute("SELECT id FROM tasks").fetchall()
+        assert len(all_tasks) == 0, (
+            f"Expected zero tasks after rejected creation, "
+            f"found: {[r['id'] for r in all_tasks]}"
         )
-        task = kb.get_task(conn, tid)
-        # Storage is verbatim — that's fine.
-        assert task.workspace_path == "../../../tmp/attacker"
-        # But resolution must refuse.
-        with pytest.raises(ValueError, match=r"non-absolute"):
-            kb.resolve_workspace(task)
     finally:
         conn.close()
 
@@ -2634,16 +2636,21 @@ def test_resolve_workspace_accepts_absolute_dir_path(kanban_home, tmp_path):
 
 
 def test_resolve_workspace_rejects_relative_worktree_path(kanban_home):
-    """Worktree paths also must be absolute when explicitly set."""
+    """Worktree paths also must be absolute when explicitly set.
+    Preflight now catches this at creation time (zero rows committed)."""
     conn = kb.connect()
     try:
-        tid = kb.create_task(
-            conn, title="wt", assignee="worker",
-            workspace_kind="worktree",
-            workspace_path="../escape",
+        with pytest.raises(ValueError, match=r"non-absolute|absolute path"):
+            kb.create_task(
+                conn, title="wt", assignee="worker",
+                workspace_kind="worktree",
+                workspace_path="../escape",
+            )
+        all_tasks = conn.execute("SELECT id FROM tasks").fetchall()
+        assert len(all_tasks) == 0, (
+            f"Expected zero tasks after rejected creation, "
+            f"found: {[r['id'] for r in all_tasks]}"
         )
-        with pytest.raises(ValueError, match=r"non-absolute"):
-            kb.resolve_workspace(kb.get_task(conn, tid))
     finally:
         conn.close()
 
