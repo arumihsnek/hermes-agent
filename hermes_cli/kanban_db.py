@@ -2984,6 +2984,32 @@ def _normalize_link_predicates(
     return normalized_status, normalized_outcomes, normalized_generation
 
 
+def _normalize_stored_link_predicates(
+    row: sqlite3.Row,
+) -> tuple[Optional[str], list[str], Optional[int]]:
+    raw_outcomes = row["required_outcomes"]
+    parsed_outcomes: Optional[list[Any]] = None
+    if raw_outcomes is not None:
+        if not isinstance(raw_outcomes, str):
+            raise ValueError("required_outcomes must contain a JSON array")
+        try:
+            decoded_outcomes = json.loads(raw_outcomes)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise ValueError("required_outcomes must contain valid JSON") from exc
+        if not isinstance(decoded_outcomes, list) or not decoded_outcomes:
+            raise ValueError("required_outcomes must contain a non-empty JSON array")
+        parsed_outcomes = decoded_outcomes
+
+    status, outcomes, generation = _normalize_link_predicates(
+        row["required_status"],
+        parsed_outcomes,
+        row["required_artifact_generation"],
+    )
+    if parsed_outcomes is not None and len(outcomes) != len(parsed_outcomes):
+        raise ValueError("required_outcomes must not contain duplicate outcomes")
+    return status, outcomes, generation
+
+
 def link_tasks(
     conn: sqlite3.Connection,
     parent_id: str,
@@ -2998,6 +3024,7 @@ def link_tasks(
     status, outcomes, generation = _normalize_link_predicates(
         required_status, required_outcomes, required_artifact_generation
     )
+    requested_predicates = (status, outcomes, generation)
     stored_predicates = (
         status,
         json.dumps(outcomes) if outcomes else None,
@@ -3018,8 +3045,13 @@ def link_tasks(
             (parent_id, child_id),
         ).fetchone()
         if existing is not None:
-            existing_predicates = tuple(existing)
-            if existing_predicates != stored_predicates:
+            try:
+                canonical_predicates = _normalize_stored_link_predicates(existing)
+            except ValueError as exc:
+                raise ValueError(
+                    f"link {parent_id} -> {child_id} stored predicates are invalid: {exc}"
+                ) from exc
+            if canonical_predicates != requested_predicates:
                 raise ValueError(
                     f"link {parent_id} -> {child_id} already exists with "
                     "different predicates"
@@ -3031,11 +3063,13 @@ def link_tasks(
                 "required_artifact_generation) VALUES (?, ?, ?, ?, ?)",
                 (parent_id, child_id, *stored_predicates),
             )
+            canonical_predicates = requested_predicates
         if not dependency_is_satisfied(conn, parent_id, child_id):
             conn.execute(
                 "UPDATE tasks SET status = 'todo' WHERE id = ? AND status = 'ready'",
                 (child_id,),
             )
+        canonical_status, canonical_outcomes, canonical_generation = canonical_predicates
         _append_event(
             conn,
             child_id,
@@ -3044,11 +3078,16 @@ def link_tasks(
                 "parent": parent_id,
                 "child": child_id,
                 "conditional": any(
-                    value is not None for value in stored_predicates
+                    value is not None
+                    for value in (
+                        canonical_status,
+                        canonical_outcomes or None,
+                        canonical_generation,
+                    )
                 ),
-                "required_status": status,
-                "required_outcomes": outcomes or None,
-                "required_artifact_generation": generation,
+                "required_status": canonical_status,
+                "required_outcomes": canonical_outcomes or None,
+                "required_artifact_generation": canonical_generation,
             },
         )
 

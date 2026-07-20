@@ -141,6 +141,98 @@ def test_identical_normalized_relink_is_idempotent(kanban_home):
         assert all(event.payload["conditional"] is True for event in linked)
 
 
+def test_relink_normalizes_semantically_identical_legacy_predicates(kanban_home):
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="review")
+        child = kb.create_task(conn, title="integrate")
+        legacy_predicates = (" DONE ", '[" needs_changes ", "ACCEPT"]', 0)
+        conn.execute(
+            "INSERT INTO task_links "
+            "(parent_id, child_id, required_status, required_outcomes, "
+            "required_artifact_generation) VALUES (?, ?, ?, ?, ?)",
+            (parent, child, *legacy_predicates),
+        )
+
+        kb.link_tasks(
+            conn,
+            parent,
+            child,
+            required_status="done",
+            required_outcomes=["accept", "needs_changes"],
+            required_artifact_generation=0,
+        )
+
+        edge = conn.execute(
+            "SELECT required_status, required_outcomes, "
+            "required_artifact_generation FROM task_links "
+            "WHERE parent_id = ? AND child_id = ?",
+            (parent, child),
+        ).fetchone()
+        assert tuple(edge) == legacy_predicates
+        linked = [
+            event
+            for event in kb.list_events(conn, child)
+            if event.kind == "linked"
+        ]
+        assert len(linked) == 1
+        assert linked[0].payload == {
+            "parent": parent,
+            "child": child,
+            "conditional": True,
+            "required_status": "done",
+            "required_outcomes": ["accept", "needs_changes"],
+            "required_artifact_generation": 0,
+        }
+
+
+@pytest.mark.parametrize(
+    "legacy_predicates",
+    [
+        ("unknown", '["accept"]', 0),
+        ("done", "not-json", 0),
+        ("done", '"accept"', 0),
+        ("done", "[]", 0),
+        ("done", '["accept", "unknown"]', 0),
+        ("done", '["accept"]', -1),
+    ],
+)
+def test_relink_rejects_invalid_legacy_predicates_without_overwriting(
+    kanban_home, legacy_predicates,
+):
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="review")
+        child = kb.create_task(conn, title="integrate")
+        conn.execute(
+            "INSERT INTO task_links "
+            "(parent_id, child_id, required_status, required_outcomes, "
+            "required_artifact_generation) VALUES (?, ?, ?, ?, ?)",
+            (parent, child, *legacy_predicates),
+        )
+
+        with pytest.raises(ValueError, match="stored predicates.*invalid"):
+            kb.link_tasks(
+                conn,
+                parent,
+                child,
+                required_status="done",
+                required_outcomes=["accept"],
+                required_artifact_generation=0,
+            )
+
+        edge = conn.execute(
+            "SELECT required_status, required_outcomes, "
+            "required_artifact_generation FROM task_links "
+            "WHERE parent_id = ? AND child_id = ?",
+            (parent, child),
+        ).fetchone()
+        assert tuple(edge) == legacy_predicates
+        assert not [
+            event
+            for event in kb.list_events(conn, child)
+            if event.kind == "linked"
+        ]
+
+
 @pytest.mark.parametrize("required_outcomes", ["accept", b"accept"])
 def test_link_rejects_scalar_required_outcomes(kanban_home, required_outcomes):
     with kb.connect() as conn:
