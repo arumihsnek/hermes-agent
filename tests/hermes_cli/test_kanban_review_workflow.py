@@ -426,12 +426,14 @@ def test_completed_review_closes_claim_and_run(board):
 
     # Claim state is cleared
     post = board.execute(
-        "SELECT claim_lock, claim_expires, worker_pid FROM tasks WHERE id=?",
+        "SELECT claim_lock, claim_expires, worker_pid, current_run_id "
+        "FROM tasks WHERE id=?",
         (review,),
     ).fetchone()
     assert post["claim_lock"] is None
     assert post["claim_expires"] is None
     assert post["worker_pid"] is None
+    assert post["current_run_id"] is None
 
     # Run is closed
     run = board.execute(

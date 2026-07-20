@@ -5474,23 +5474,21 @@ def complete_review_task(
         action = "integrate" if verdict == "ACCEPT" else ("correct" if verdict in {"NEEDS_CHANGES", "INSUFFICIENT_EVIDENCE"} else "human_decision")
         payload = {"review_version": 1, "review_of_task_id": review["review_of_task_id"], "artifact_ref": review["artifact_ref"], "artifact_generation": review["review_generation"], "verdict": verdict, "blocking_findings": findings, "evidence_reproduced": reproduced, "required_next_transition": {"action": action}}
         now = int(time.time())
+        current_run_id = review["current_run_id"]
         # Atomically close claim state and mark done.
         conn.execute(
             "UPDATE tasks SET status='done', outcome=?, verdict=?, review_payload=?, "
             "  gate_type=NULL, gate_payload=NULL, completed_at=?, "
-            "  claim_lock=NULL, claim_expires=NULL, worker_pid=NULL "
+            "  claim_lock=NULL, claim_expires=NULL, worker_pid=NULL, current_run_id=NULL "
             "WHERE id=? AND status IN ('running', 'review')",
             (verdict.lower(), verdict, json.dumps(payload, ensure_ascii=False), now, review_task_id),
         )
-        # Close the current run if one exists.
-        run_id_row = conn.execute(
-            "SELECT current_run_id FROM tasks WHERE id=?", (review_task_id,),
-        ).fetchone()
-        if run_id_row and run_id_row["current_run_id"]:
+        # Close the run that was current when the transaction began.
+        if current_run_id:
             conn.execute(
                 "UPDATE task_runs SET status='completed', outcome='completed', "
                 "  ended_at=? WHERE id=? AND ended_at IS NULL",
-                (now, int(run_id_row["current_run_id"])),
+                (now, int(current_run_id)),
             )
         source_id = review["review_of_task_id"]
         if verdict == "ACCEPT":
