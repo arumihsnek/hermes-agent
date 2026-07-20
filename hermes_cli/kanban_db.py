@@ -4538,6 +4538,161 @@ def edit_completed_task_result(
     return True
 
 
+# Sentinel string that worker and operator ``kanban_block`` calls
+# prefix the reason with to signal "this is a review handoff, please
+# auto-create a reviewer card." Matched case-insensitively and
+# tolerates the trailing-colon and whitespace variations workers have
+# historically emitted ("review-required", "Review-Required: ",
+# "REVIEW-REQUIRED ...").
+_REVIEW_REQUIRED_PREFIX = "review-required"
+
+
+def _review_required_reason(reason: Optional[str]) -> bool:
+    """Return True iff ``reason`` looks like a review handoff."""
+    if not reason:
+        return False
+    head = reason.strip().lower()
+    return head.startswith(_REVIEW_REQUIRED_PREFIX)
+
+
+def _resolve_reviewer_profile() -> Optional[str]:
+    """Return the profile name to assign to auto-created reviewer
+    cards, or ``None`` to disable auto-creation.
+
+    Resolved from ``kanban.review_required.assignee`` in the active
+    config; falls back to ``"reviewer"`` (the conventional profile
+    name in the miniapp / Wilson-proposals deployments). An empty
+    string in config disables the feature.
+    """
+    try:
+        from hermes_cli.config import load_config
+        cfg = load_config() or {}
+    except Exception:
+        cfg = {}
+    kanban_cfg = cfg.get("kanban") or {}
+    review_cfg = kanban_cfg.get("review_required") or {}
+    raw = review_cfg.get("assignee")
+    if raw is None:
+        return "reviewer"
+    name = str(raw).strip()
+    if not name:
+        return None  # explicit disable
+    return name
+
+
+def _auto_create_reviewer_card(
+    conn: sqlite3.Connection,
+    source_task_id: str,
+    source_title: str,
+    source_assignee: Optional[str],
+    source_body: Optional[str],
+    block_reason: Optional[str],
+) -> Optional[str]:
+    """Materialise a reviewer card for a ``review-required`` block.
+
+    The card is created as a **sibling** of the source task (no
+    ``parents=`` link) so the dispatcher's normal ready→spawn path
+    picks it up on the very next tick. The source task remains
+    ``blocked`` as the durable human-review record; only the new
+    reviewer card is ``ready``.
+
+    Returns the new task id, or ``None`` when no card was created
+    (preflight failed, idempotency hit, or feature disabled). The
+    caller never observes an exception: any internal failure is
+    logged at debug level and surfaced via a ``task_events`` row so
+    operators can diagnose.
+
+    Idempotency: ``idempotency_key="auto-review-required:<source>"``
+    means a second block of the same source (after an unblock
+    cycle) returns the original card id rather than creating a
+    second one — caps re-reviews at 1 per source task, which is
+    exactly what the board spec asks for.
+    """
+    profile = _resolve_reviewer_profile()
+    if not profile:
+        _append_event(
+            conn, source_task_id, "review_required_skipped",
+            {"reason": "feature disabled (kanban.review_required.assignee empty)"},
+        )
+        return None
+
+    # Preflight: the assignee profile must exist on disk, otherwise
+    # ``_default_spawn`` will fail with "Profile 'X' does not exist"
+    # and the worker will crash on startup. Better to log + skip
+    # than to leave a card that burns dispatcher ticks forever
+    # (kanban-board-orchestration Pitfall #4 / #6).
+    try:
+        from hermes_cli.profiles import profile_exists
+        if not profile_exists(profile):
+            _append_event(
+                conn, source_task_id, "review_required_skipped",
+                {
+                    "reason": "reviewer profile not installed",
+                    "profile": profile,
+                },
+            )
+            return None
+    except Exception as exc:  # pragma: no cover - defensive
+        _log.debug(
+            "kanban auto-reviewer: profile_exists(%r) raised %s; skipping",
+            profile, exc,
+        )
+        return None
+
+    idem_key = f"auto-review-required:{source_task_id}"
+    title = f"Re-review: {source_title}"
+    body_lines = [
+        f"Auto-created by the dispatcher after `{source_task_id}` "
+        f"blocked with reason: {block_reason!r}.",
+        "",
+        f"- **Source task:** {source_task_id}",
+        f"- **Source title:** {source_title}",
+    ]
+    if source_assignee:
+        body_lines.append(f"- **Source assignee:** {source_assignee}")
+    body_lines += [
+        f"- **Original block reason:** {block_reason or ''}",
+        "",
+        "## Source task body",
+        "",
+        source_body or "(no body)",
+    ]
+    body = "\n".join(body_lines)
+
+    # No ``parents=`` — the reviewer must not be parent-gated on the
+    # blocked coder (Pitfall #13: parent deps block promotion, and
+    # the coder task will sit in ``blocked`` until a human acts).
+    # No ``skills=`` — the assignee profile owns its own skill
+    # config; forcing a skill the profile lacks would crash the
+    # worker (Pitfall #4 / #6).
+    try:
+        new_id = create_task(
+            conn,
+            title=title,
+            body=body,
+            assignee=profile,
+            created_by="kanban.auto_reviewer",
+            workspace_kind="scratch",
+            idempotency_key=idem_key,
+        )
+    except Exception as exc:
+        _log.debug(
+            "kanban auto-reviewer: create_task failed for source %s: %s",
+            source_task_id, exc,
+        )
+        return None
+
+    _append_event(
+        conn, source_task_id, "review_required_auto_create",
+        {
+            "reviewer_task": new_id,
+            "assignee": profile,
+            "idempotency_key": idem_key,
+        },
+    )
+    return new_id
+
+
 def block_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -4750,6 +4905,27 @@ def block_task(
         run_id=run_id,
         reason=reason,
     )
+    # Auto-create a reviewer card on a first-time ``review-required``
+    # block. Runs AFTER the write txn commits so the new card is
+    # visible to the dispatcher's next tick, and AFTER the lifecycle
+    # hook so plugin observers see the source block first. Bails out
+    # silently on a missing profile or any internal error — the
+    # source task is already correctly ``blocked``; the auto-create
+    # is a best-effort convenience on top.
+    if (
+        _review_required_reason(reason)
+        and kind == "needs_input"
+        and routed_to == "blocked"  # never auto-decompose from triage
+        and _blocked_task is not None
+    ):
+        _auto_create_reviewer_card(
+            conn,
+            task_id,
+            _blocked_task.title or "",
+            _blocked_task.assignee,
+            _blocked_task.body,
+            reason,
+        )
     return True
 
 
