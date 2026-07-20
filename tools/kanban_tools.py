@@ -528,6 +528,11 @@ def _handle_complete(args: dict, **kw) -> str:
     created_cards = args.get("created_cards")
     artifacts = args.get("artifacts")
     artifact_generation = args.get("artifact_generation")
+    outcome = args.get("outcome")
+    if outcome is not None:
+        if not isinstance(outcome, str) or not outcome.strip():
+            return tool_error("outcome must be a non-empty string")
+        outcome = outcome.strip().lower()
     if artifact_generation is not None and (
         isinstance(artifact_generation, bool)
         or not isinstance(artifact_generation, int)
@@ -599,6 +604,11 @@ def _handle_complete(args: dict, **kw) -> str:
     try:
         kb, conn = _connect(board=board)
         try:
+            if outcome is not None and outcome not in kb.VALID_TASK_OUTCOMES:
+                return tool_error(
+                    "outcome must be one of: "
+                    + ", ".join(sorted(kb.VALID_TASK_OUTCOMES))
+                )
             # Goal-mode pre-completion judge gate (Issue #38367).
             # Prevent workers from bypassing the auxiliary judge by
             # calling kanban_complete before acceptance criteria are met.
@@ -635,6 +645,7 @@ def _handle_complete(args: dict, **kw) -> str:
                     conn, tid,
                     result=result, summary=summary, metadata=metadata,
                     created_cards=created_cards,
+                    outcome=outcome,
                     artifact_generation=artifact_generation,
                     expected_run_id=_worker_run_id(tid),
                 )
@@ -1278,6 +1289,17 @@ KANBAN_COMPLETE_SCHEMA = {
                     "Optional immutable artifact generation produced by this run. "
                     "Must be greater than the task's current generation; it is "
                     "recorded atomically with completion and wakes matching waiters."
+                ),
+            },
+            "outcome": {
+                "type": "string",
+                "enum": [
+                    "accept", "cancelled", "failed", "insufficient_evidence",
+                    "needs_changes", "succeeded", "superseded",
+                ],
+                "description": (
+                    "Optional semantic completion outcome. Recorded atomically with "
+                    "completion and wakes matching required_outcomes dependency gates."
                 ),
             },
             "artifacts": {

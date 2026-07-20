@@ -3333,7 +3333,10 @@ def _validate_persisted_dependency_wait_payload(
     seen: set[str] = set()
     for wait in waits:
         if not isinstance(wait, dict) or set(wait) != _DEPENDENCY_WAIT_FIELDS:
-            actual_fields = sorted(wait) if isinstance(wait, dict) else type(wait).__name__
+            actual_fields = (
+                sorted(repr(field) for field in wait)
+                if isinstance(wait, dict) else type(wait).__name__
+            )
             raise ValueError(
                 "dependency gate entries must use the exact canonical fields; "
                 f"got {actual_fields!r}, expected {sorted(_DEPENDENCY_WAIT_FIELDS)!r}"
@@ -3353,11 +3356,19 @@ def _validate_persisted_dependency_wait_payload(
             "status", "outcome", "artifact_generation",
         }:
             raise ValueError("observed_fingerprint must use the exact canonical fields")
-        if fingerprint["status"] not in VALID_STATUSES:
-            raise ValueError("observed fingerprint status is invalid")
+        fingerprint_status = fingerprint["status"]
         if (
-            fingerprint["outcome"] is not None
-            and fingerprint["outcome"] not in VALID_TASK_OUTCOMES
+            not isinstance(fingerprint_status, str)
+            or fingerprint_status not in VALID_STATUSES
+        ):
+            raise ValueError("observed fingerprint status is invalid")
+        fingerprint_outcome = fingerprint["outcome"]
+        if (
+            fingerprint_outcome is not None
+            and (
+                not isinstance(fingerprint_outcome, str)
+                or fingerprint_outcome not in VALID_TASK_OUTCOMES
+            )
         ):
             raise ValueError("observed fingerprint outcome is invalid")
         observed_generation = fingerprint["artifact_generation"]
@@ -3482,7 +3493,7 @@ def _wake_dependency_waiters_for_task(
     for row in rows:
         try:
             payload = _load_dependency_wait_payload(conn, row["id"], row["gate_payload"])
-        except ValueError:
+        except (TypeError, ValueError):
             # One corrupt waiter must never roll back the valid upstream write.
             continue
         if not _dependency_wait_matches(conn, payload):
@@ -6177,12 +6188,17 @@ def archive_task(conn: sqlite3.Connection, task_id: str) -> bool:
     with write_txn(conn):
         cur = conn.execute(
             "UPDATE tasks SET status = 'archived', "
-            "    claim_lock = NULL, claim_expires = NULL, worker_pid = NULL "
+            "    claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, "
+            "    gate_type = NULL, gate_payload = NULL, block_kind = NULL "
             "WHERE id = ? AND status != 'archived'",
             (task_id,),
         )
         if cur.rowcount != 1:
             return False
+        conn.execute(
+            "DELETE FROM dependency_wait_watchers WHERE waiter_task_id = ?",
+            (task_id,),
+        )
         # If archive happened while a run was still in flight (e.g. user
         # archived a running task from the dashboard), close that run with
         # outcome='reclaimed' so attempt history isn't orphaned.
@@ -6200,6 +6216,19 @@ def archive_task(conn: sqlite3.Connection, task_id: str) -> bool:
     return True
 
 
+def _has_active_dependency_waiters(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Return whether deleting ``task_id`` would orphan a live typed gate."""
+    return conn.execute(
+        "SELECT 1 FROM tasks waiter "
+        "WHERE waiter.status = 'blocked' AND waiter.gate_type = 'dependency' AND ("
+        "EXISTS (SELECT 1 FROM dependency_wait_watchers w "
+        "        WHERE w.upstream_task_id = ? AND w.waiter_task_id = waiter.id) "
+        "OR EXISTS (SELECT 1 FROM task_links l "
+        "           WHERE l.parent_id = ? AND l.child_id = waiter.id)) LIMIT 1",
+        (task_id, task_id),
+    ).fetchone() is not None
+
+
 def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
     """Permanently remove an already-archived task and its related rows.
 
@@ -6213,6 +6242,8 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
             (task_id,),
         ).fetchone()
         if not row or row["status"] != "archived":
+            return False
+        if _has_active_dependency_waiters(conn, task_id):
             return False
         conn.execute(
             "DELETE FROM task_links WHERE parent_id = ? OR child_id = ?",
@@ -6242,6 +6273,8 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
     if the task was not found.
     """
     with write_txn(conn):
+        if _has_active_dependency_waiters(conn, task_id):
+            return False
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         if cur.rowcount != 1:
             return False

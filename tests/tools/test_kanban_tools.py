@@ -336,6 +336,56 @@ def test_complete_schema_and_handler_support_artifact_generation(worker_env):
         conn.close()
 
 
+def test_complete_schema_and_handler_support_outcome_waits(worker_env):
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    outcome_prop = kt.KANBAN_COMPLETE_SCHEMA["parameters"]["properties"]["outcome"]
+    assert set(outcome_prop["enum"]) == set(kb.VALID_TASK_OUTCOMES)
+
+    conn = kb.connect()
+    try:
+        waiter = kb.create_task(conn, title="outcome waiter", assignee="worker")
+        assert kb.claim_task(conn, waiter, claimer="worker") is not None
+        assert kb.block_task(
+            conn,
+            waiter,
+            reason="need accept",
+            kind="dependency",
+            wait_for=[{"task_id": worker_env, "required_outcomes": ["accept"]}],
+        )
+    finally:
+        conn.close()
+
+    out = kt._handle_complete({"summary": "accepted", "outcome": "accept"})
+    assert json.loads(out)["ok"] is True
+
+    conn = kb.connect()
+    try:
+        completed = kb.get_task(conn, worker_env)
+        ready = kb.get_task(conn, waiter)
+        assert completed is not None and completed.outcome == "accept"
+        assert ready is not None and ready.status == "ready"
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("value", ["unknown", " ", 7])
+def test_complete_handler_rejects_invalid_outcome(worker_env, value):
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    out = kt._handle_complete({"summary": "invalid outcome", "outcome": value})
+
+    assert "outcome must be" in json.loads(out)["error"]
+    conn = kb.connect()
+    try:
+        task = kb.get_task(conn, worker_env)
+        assert task is not None and task.status == "running" and task.outcome is None
+    finally:
+        conn.close()
+
+
 @pytest.mark.parametrize("value", [True, -1, "2"])
 def test_complete_handler_rejects_invalid_artifact_generation(worker_env, value):
     from hermes_cli import kanban_db as kb

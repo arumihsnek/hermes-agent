@@ -193,8 +193,27 @@ def test_archiving_structural_parent_can_wake_dependency_wait(
             "task_id": "{parent}", "observed_event_id": 0,
             "required_status": "done", "required_outcomes": [],
         }]},
+        {"wait_for": [{
+            "task_id": "{parent}", "observed_event_id": 0,
+            "observed_fingerprint": {
+                "status": [], "outcome": None, "artifact_generation": None,
+            },
+            "required_status": "done", "required_outcomes": [],
+            "required_artifact_generation": None,
+        }]},
+        {"wait_for": [{
+            "task_id": "{parent}", "observed_event_id": 0,
+            "observed_fingerprint": {
+                "status": "ready", "outcome": {}, "artifact_generation": None,
+            },
+            "required_status": "done", "required_outcomes": [],
+            "required_artifact_generation": None,
+        }]},
     ],
-    ids=["unknown-field", "bool-observed-id", "wrong-outcomes-type", "no-predicate", "missing-field"],
+    ids=[
+        "unknown-field", "bool-observed-id", "wrong-outcomes-type", "no-predicate",
+        "missing-field", "unhashable-fingerprint-status", "unhashable-fingerprint-outcome",
+    ],
 )
 def test_malformed_persisted_waiter_fails_closed_without_poisoning_upstream(
     kanban_home: Path, payload: dict,
@@ -301,11 +320,12 @@ def test_hard_delete_paths_remove_dependency_watcher_routes(kanban_home: Path) -
             wait_for=[_wait(archived_parent, required_status="done")],
         )
         assert kb.archive_task(conn, archived_parent)
-        assert kb.delete_archived_task(conn, archived_parent)
+        assert not kb.delete_archived_task(conn, archived_parent)
+        assert kb.get_task(conn, archived_parent) is not None
         assert conn.execute(
             "SELECT 1 FROM dependency_wait_watchers WHERE upstream_task_id = ?",
             (archived_parent,),
-        ).fetchone() is None
+        ).fetchone() is not None
 
         second_parent = kb.create_task(conn, title="second upstream")
         deleted_waiter = _running(conn, "deleted waiter")
@@ -320,4 +340,66 @@ def test_hard_delete_paths_remove_dependency_watcher_routes(kanban_home: Path) -
         assert conn.execute(
             "SELECT 1 FROM dependency_wait_watchers WHERE waiter_task_id = ?",
             (deleted_waiter,),
+        ).fetchone() is None
+
+
+def test_delete_active_watched_upstream_is_rejected_without_stranding_waiter(
+    kanban_home: Path,
+) -> None:
+    with kb.connect_closing() as conn:
+        upstream = kb.create_task(conn, title="watched upstream")
+        waiter = _running(conn, "waiter")
+        kb.block_task(
+            conn, waiter, reason="wait", kind="dependency",
+            wait_for=[_wait(upstream, required_status="done")],
+        )
+
+        assert not kb.delete_task(conn, upstream)
+
+        assert kb.get_task(conn, upstream) is not None
+        blocked = kb.get_task(conn, waiter)
+        assert blocked is not None and blocked.status == "blocked"
+        assert conn.execute(
+            "SELECT 1 FROM dependency_wait_watchers "
+            "WHERE upstream_task_id = ? AND waiter_task_id = ?",
+            (upstream, waiter),
+        ).fetchone() is not None
+
+
+def test_delete_structural_parent_of_dependency_gate_is_rejected(
+    kanban_home: Path,
+) -> None:
+    with kb.connect_closing() as conn:
+        watched = kb.create_task(conn, title="watched")
+        structural = kb.create_task(conn, title="structural")
+        waiter = _running(conn, "waiter")
+        kb.link_tasks(conn, structural, waiter)
+        kb.block_task(
+            conn, waiter, reason="wait", kind="dependency",
+            wait_for=[_wait(watched, required_status="done")],
+        )
+
+        assert not kb.delete_task(conn, structural)
+        assert kb.get_task(conn, structural) is not None
+        blocked = kb.get_task(conn, waiter)
+        assert blocked is not None and blocked.status == "blocked"
+
+
+def test_archiving_waiter_clears_gate_and_reverse_routes(kanban_home: Path) -> None:
+    with kb.connect_closing() as conn:
+        upstream = kb.create_task(conn, title="upstream")
+        waiter = _running(conn, "waiter")
+        kb.block_task(
+            conn, waiter, reason="wait", kind="dependency",
+            wait_for=[_wait(upstream, required_status="done")],
+        )
+
+        assert kb.archive_task(conn, waiter)
+
+        archived = kb.get_task(conn, waiter)
+        assert archived is not None and archived.status == "archived"
+        assert archived.gate_type is None and archived.gate_payload is None
+        assert conn.execute(
+            "SELECT 1 FROM dependency_wait_watchers WHERE waiter_task_id = ?",
+            (waiter,),
         ).fetchone() is None
