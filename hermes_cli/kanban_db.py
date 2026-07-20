@@ -6302,7 +6302,13 @@ def _compute_root_spec_hash(title: str, body: Optional[str]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _is_vague_plan(title: str, body: Optional[str]) -> bool:
+def _is_vague_plan(
+    title: str,
+    body: Optional[str] = None,
+    *,
+    workspace_kind: Optional[str] = None,
+    workspace_path: Optional[str] = None,
+) -> bool:
     """Heuristic: return True when the task title/body looks like a vague
     plan with no canonical plan/issue/artifact reference.
 
@@ -6310,7 +6316,14 @@ def _is_vague_plan(title: str, body: Optional[str]) -> bool:
       - 'finish the plan', 'terminar el plan', 'do stuff', 'figure it out'
       - Empty or very short body
       - Title shorter than 8 chars with no plan/issue/ticket reference
+
+    A task with an explicit workspace (dir + path) is never vague, even
+    if the title is short, because the workspace scopes the work.
     """
+    # Explicit workspace → not vague (the workspace IS the scope reference)
+    if workspace_kind and workspace_path:
+        return False
+
     lower_title = (title or "").strip().lower()
     lower_body = (body or "").strip().lower()
 
@@ -6464,7 +6477,11 @@ def decompose_triage_task(
     current_gen = data_row["decomposition_generation"] or 0
 
     # --- Vague plan detection: set clarification gate, create no children ---
-    if _is_vague_plan(root_title, root_body):
+    if _is_vague_plan(
+        root_title, root_body,
+        workspace_kind=data_row["workspace_kind"],
+        workspace_path=data_row["workspace_path"],
+    ):
         set_task_gate(
             conn, task_id, "clarification",
             {
