@@ -946,6 +946,15 @@ def delete_task(task_id: str, board: Optional[str] = Query(None)):
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
+        task = kanban_db.get_task(conn, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail=f"task {task_id} not found")
+        if kanban_db._has_active_dependency_waiters(conn, task_id):
+            raise HTTPException(
+                status_code=409,
+                detail=f"task {task_id} has active dependency waiters; "
+                       f"resolve or remove the waiter(s) first",
+            )
         ok = kanban_db.delete_task(conn, task_id)
         if not ok:
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")

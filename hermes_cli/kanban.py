@@ -2083,7 +2083,10 @@ def _cmd_archive(args: argparse.Namespace) -> int:
             for tid in purge_ids:
                 if not kb.delete_archived_task(conn, tid):
                     failed.append(tid)
-                    print(f"cannot delete {tid} (must already be archived)", file=sys.stderr)
+                    if kb.get_task(conn, tid) and kb._has_active_dependency_waiters(conn, tid):
+                        print(f"cannot delete {tid}: protected by active dependency waiters", file=sys.stderr)
+                    else:
+                        print(f"cannot delete {tid} (must already be archived)", file=sys.stderr)
                 else:
                     print(f"Deleted {tid}")
             return 0 if not failed else 1
