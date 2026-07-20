@@ -157,6 +157,13 @@ def test_preflight_passes_when_profile_has_required_skills(monkeypatch):
         pf, "_list_profile_skill_names",
         lambda profile_name: {"test-driven-development", "systematic-debugging"},
     )
+    # Also provide a valid capability manifest.
+    monkeypatch.setattr(
+        pf, "read_profile_kanban_manifest",
+        lambda profile_name: pf.KanbanProfileManifest(
+            auto_routable=True, capabilities=["code.implement", "code.test"],
+        ),
+    )
 
     result = creation_preflight(
         workspace_kind="scratch",
@@ -174,6 +181,13 @@ def test_preflight_checks_all_skill_sources(monkeypatch):
     monkeypatch.setattr(
         pf, "_list_profile_skill_names",
         lambda profile_name: {"local-skill", "bundled-skill"},
+    )
+    # Also provide a valid capability manifest.
+    monkeypatch.setattr(
+        pf, "read_profile_kanban_manifest",
+        lambda profile_name: pf.KanbanProfileManifest(
+            auto_routable=True, capabilities=["code.implement", "code.test"],
+        ),
     )
 
     result = creation_preflight(
@@ -321,6 +335,12 @@ def test_preflight_profile_default_skills_ok_without_card_forcing(monkeypatch):
             "clean-architecture",
         },
     )
+    monkeypatch.setattr(
+        pf, "read_profile_kanban_manifest",
+        lambda profile_name: pf.KanbanProfileManifest(
+            auto_routable=True, capabilities=["architecture.design", "architecture.review"],
+        ),
+    )
 
     # No explicit skills passed — the profile's own skills should suffice.
     result = creation_preflight(
@@ -344,6 +364,12 @@ def test_preflight_profile_default_skills_ok_with_empty_list(monkeypatch):
         pf, "_list_profile_skill_names",
         lambda profile_name: {"test-driven-development"},
     )
+    monkeypatch.setattr(
+        pf, "read_profile_kanban_manifest",
+        lambda profile_name: pf.KanbanProfileManifest(
+            auto_routable=True, capabilities=["code.implement"],
+        ),
+    )
 
     result = creation_preflight(
         workspace_kind="scratch",
@@ -355,3 +381,87 @@ def test_preflight_profile_default_skills_ok_with_empty_list(monkeypatch):
         f"Empty skills list should pass (profile has its own skills), "
         f"got errors: {result.errors}"
     )
+
+
+# ===== Finding 1: Validate profile capability manifest in preflight =====
+
+def test_creation_preflight_rejects_profile_without_auto_routable(monkeypatch):
+    """A profile that is not auto_routable must fail creation_preflight
+    when an assignee is provided."""
+    from hermes_cli import profiles
+    monkeypatch.setattr(profiles, "profile_exists", lambda name, **kw: True)
+    monkeypatch.setattr(
+        pf, "_list_profile_skill_names",
+        lambda profile_name: set(),
+    )
+    monkeypatch.setattr(
+        pf, "read_profile_kanban_manifest",
+        lambda profile_name: pf.KanbanProfileManifest(
+            auto_routable=False, capabilities=["code.implement"],
+        ),
+    )
+
+    result = creation_preflight(
+        workspace_kind="scratch",
+        workspace_path=None,
+        assignee="not-auto-routable",
+        skills=None,
+    )
+    assert not result.ok
+    errors_lower = [e.lower() for e in result.errors]
+    assert any("auto_routable" in e or "not routable" in e for e in errors_lower), (
+        f"Expected error about auto_routable, got: {result.errors}"
+    )
+
+
+def test_creation_preflight_rejects_profile_without_capabilities(monkeypatch):
+    """A profile that is auto_routable but has no capabilities must fail."""
+    from hermes_cli import profiles
+    monkeypatch.setattr(profiles, "profile_exists", lambda name, **kw: True)
+    monkeypatch.setattr(
+        pf, "_list_profile_skill_names",
+        lambda profile_name: set(),
+    )
+    monkeypatch.setattr(
+        pf, "read_profile_kanban_manifest",
+        lambda profile_name: pf.KanbanProfileManifest(
+            auto_routable=True, capabilities=[],
+        ),
+    )
+
+    result = creation_preflight(
+        workspace_kind="scratch",
+        workspace_path=None,
+        assignee="no-capabilities",
+        skills=None,
+    )
+    assert not result.ok
+    errors_lower = [e.lower() for e in result.errors]
+    assert any("capabilities" in e and ("none" in e or "empty" in e or "no" in e)
+               for e in errors_lower), (
+        f"Expected error about empty capabilities, got: {result.errors}"
+    )
+
+
+def test_creation_preflight_passes_with_valid_manifest(monkeypatch):
+    """A profile that is auto_routable with capabilities must pass."""
+    from hermes_cli import profiles
+    monkeypatch.setattr(profiles, "profile_exists", lambda name, **kw: True)
+    monkeypatch.setattr(
+        pf, "_list_profile_skill_names",
+        lambda profile_name: set(),
+    )
+    monkeypatch.setattr(
+        pf, "read_profile_kanban_manifest",
+        lambda profile_name: pf.KanbanProfileManifest(
+            auto_routable=True, capabilities=["code.implement", "code.test"],
+        ),
+    )
+
+    result = creation_preflight(
+        workspace_kind="scratch",
+        workspace_path=None,
+        assignee="coder",
+        skills=None,
+    )
+    assert result.ok, f"Expected pass, got: {result.errors}"

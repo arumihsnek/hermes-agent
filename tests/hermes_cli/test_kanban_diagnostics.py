@@ -773,3 +773,373 @@ def test_severity_at_or_above_uses_threshold_semantics():
     assert kd.severity_at_or_above("error", "critical") is False
     assert kd.severity_at_or_above("mystery", "warning") is False
     assert kd.severity_at_or_above("warning", None) is True
+
+
+# ---------------------------------------------------------------------------
+# repeated_equivalent_blocked — repeated blocked events with same reason
+# ---------------------------------------------------------------------------
+
+
+def test_repeated_equivalent_blocked_fires():
+    """A task blocked 3+ times with the same reason and no state change."""
+    now = int(time.time())
+    task = _task(status="blocked", block_recurrences=3)
+    events = [
+        _event("blocked", ts=now - 3600 * 2, reason="needs credentials"),
+        _event("unblocked", ts=now - 3600 * 1.5),
+        _event("blocked", ts=now - 3600 * 1, reason="needs credentials"),
+        _event("unblocked", ts=now - 1800),
+        _event("blocked", ts=now - 600, reason="needs credentials"),
+    ]
+    diags = kd.compute_task_diagnostics(task, events, [], now=now)
+    triggered = [d for d in diags if d.kind == "repeated_equivalent_blocked"]
+    assert len(triggered) == 1
+    d = triggered[0]
+    assert d.severity == "warning"
+    assert d.data["blocked_count"] >= 3
+
+
+def test_repeated_equivalent_blocked_silent_below_threshold():
+    """Only 2 blocks with same reason → not enough to flag."""
+    now = int(time.time())
+    task = _task(status="blocked", block_recurrences=2)
+    events = [
+        _event("blocked", ts=now - 3600, reason="needs credentials"),
+        _event("unblocked", ts=now - 1800),
+        _event("blocked", ts=now - 600, reason="needs credentials"),
+    ]
+    diags = kd.compute_task_diagnostics(task, events, [], now=now)
+    assert [d for d in diags if d.kind == "repeated_equivalent_blocked"] == []
+
+
+def test_repeated_equivalent_blocked_silent_when_resolved():
+    """A clean completion after the blocked events suppresses the diagnostic."""
+    task = _task(status="done", block_recurrences=3)
+    events = [
+        _event("blocked", ts=100, reason="needs credentials"),
+        _event("completed", ts=200, summary="resolved"),
+    ]
+    diags = kd.compute_task_diagnostics(task, events, [])
+    assert [d for d in diags if d.kind == "repeated_equivalent_blocked"] == []
+
+
+# ---------------------------------------------------------------------------
+# done_reviewer_non_accept — done reviewer with non-ACCEPT outcome
+# ---------------------------------------------------------------------------
+
+
+def test_done_reviewer_non_accept_fires():
+    """A done reviewer task with outcome=NEEDS_CHANGES and a child edge."""
+    task = _task(status="done", review_of_task_id="t_source",
+                 verdict="NEEDS_CHANGES", outcome="needs_changes")
+    diags = kd.compute_task_diagnostics(task, [], [])
+    triggered = [d for d in diags if d.kind == "done_reviewer_non_accept"]
+    assert len(triggered) == 1
+    d = triggered[0]
+    assert d.severity == "error"
+    assert d.data["verdict"] == "NEEDS_CHANGES"
+
+
+def test_done_reviewer_accept_silent():
+    """A done reviewer with ACCEPT should not fire."""
+    task = _task(status="done", review_of_task_id="t_source",
+                 verdict="ACCEPT", outcome="accept")
+    diags = kd.compute_task_diagnostics(task, [], [])
+    assert [d for d in diags if d.kind == "done_reviewer_non_accept"] == []
+
+
+def test_done_reviewer_non_accept_skips_non_review():
+    """A done task without review_of_task_id should not fire."""
+    task = _task(status="done", verdict=None, outcome="accept")
+    diags = kd.compute_task_diagnostics(task, [], [])
+    assert [d for d in diags if d.kind == "done_reviewer_non_accept"] == []
+
+
+# ---------------------------------------------------------------------------
+# orphan_review — review lacking artifact handoff
+# ---------------------------------------------------------------------------
+
+
+def test_orphan_review_fires():
+    """A review task with no artifact_ref or artifact_generation."""
+    task = _task(status="running", review_of_task_id="t_source",
+                 artifact_ref=None, artifact_generation=None)
+    diags = kd.compute_task_diagnostics(task, [], [])
+    triggered = [d for d in diags if d.kind == "orphan_review"]
+    assert len(triggered) == 1
+    assert triggered[0].severity == "error"
+    assert triggered[0].data["review_of"] == "t_source"
+
+
+def test_orphan_review_silent_with_artifact():
+    """A review with an artifact_ref and generation is valid."""
+    task = _task(status="running", review_of_task_id="t_source",
+                 artifact_ref="abc123", artifact_generation=1)
+    diags = kd.compute_task_diagnostics(task, [], [])
+    assert [d for d in diags if d.kind == "orphan_review"] == []
+
+
+def test_orphan_review_skips_non_review():
+    """A task without review_of_task_id is not a review."""
+    task = _task(status="running")
+    diags = kd.compute_task_diagnostics(task, [], [])
+    assert [d for d in diags if d.kind == "orphan_review"] == []
+
+
+# ---------------------------------------------------------------------------
+# invalid_workspace — invalid or relative workspace path
+# ---------------------------------------------------------------------------
+
+
+def test_invalid_workspace_fires_relative_path():
+    """A task with a relative workspace_path should fire."""
+    task = _task(status="ready", workspace_kind="dir",
+                 workspace_path="relative/path")
+    diags = kd.compute_task_diagnostics(task, [], [])
+    triggered = [d for d in diags if d.kind == "invalid_workspace"]
+    assert len(triggered) == 1
+    assert triggered[0].severity == "error"
+
+
+def test_invalid_workspace_fires_nonexistent_path():
+    """A task with an absolute but non-existent workspace_path should fire."""
+    task = _task(status="ready", workspace_kind="dir",
+                 workspace_path="/nonexistent/path/that/definitely/doesnt/exist")
+    diags = kd.compute_task_diagnostics(task, [], [])
+    triggered = [d for d in diags if d.kind == "invalid_workspace"]
+    assert len(triggered) == 1
+
+
+def test_invalid_workspace_silent_on_scratch():
+    """Scratch workspaces are always valid (created on demand)."""
+    task = _task(status="ready", workspace_kind="scratch", workspace_path=None)
+    diags = kd.compute_task_diagnostics(task, [], [])
+    assert [d for d in diags if d.kind == "invalid_workspace"] == []
+
+
+def test_invalid_workspace_silent_valid_path(tmp_path):
+    """An existing absolute path should not fire."""
+    valid_dir = tmp_path / "valid_workspace"
+    valid_dir.mkdir()
+    task = _task(status="ready", workspace_kind="dir",
+                 workspace_path=str(valid_dir))
+    diags = kd.compute_task_diagnostics(task, [], [])
+    assert [d for d in diags if d.kind == "invalid_workspace"] == []
+
+
+# ---------------------------------------------------------------------------
+# missing_skill — missing/disabled skill for exact profile
+# ---------------------------------------------------------------------------
+
+
+def test_missing_skill_fires_with_unknown_skill():
+    """Task with a skill that doesn't exist on the profile."""
+    task = _task(status="ready", assignee="coder",
+                 skills='["non_existent_skill_xyz"]')
+    diags = kd.compute_task_diagnostics(task, [], [])
+    triggered = [d for d in diags if d.kind == "missing_skill"]
+    assert len(triggered) == 1
+    assert triggered[0].severity == "error"
+
+
+def test_missing_skill_silent_without_skills():
+    """Task with no skills set should not fire."""
+    task = _task(status="ready", assignee="coder", skills=None)
+    diags = kd.compute_task_diagnostics(task, [], [])
+    assert [d for d in diags if d.kind == "missing_skill"] == []
+
+
+def test_missing_skill_silent_with_valid_skills(monkeypatch, tmp_path):
+    """Standard TDD skills should be present on the coder profile."""
+    # Set up a mock skills directory with the skills.
+    skills_dir = tmp_path / ".hermes" / "profiles" / "coder" / "skills"
+    (skills_dir / "software-development" / "test-driven-development").mkdir(parents=True)
+    (skills_dir / "software-development" / "test-driven-development" / "SKILL.md").write_text("# TDD")
+    (skills_dir / "software-development" / "systematic-debugging").mkdir(parents=True)
+    (skills_dir / "software-development" / "systematic-debugging" / "SKILL.md").write_text("# SD")
+    home = tmp_path / ".hermes" / "profiles" / "coder"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    task = _task(status="ready", assignee="coder",
+                 skills='["test-driven-development", "systematic-debugging"]')
+    diags = kd.compute_task_diagnostics(task, [], [])
+    assert [d for d in diags if d.kind == "missing_skill"] == []
+
+
+# ---------------------------------------------------------------------------
+# duplicate_dag — duplicate active DAG/root specification
+# ---------------------------------------------------------------------------
+
+
+def _make_board_tasks(*task_dicts):
+    """Helper: build a list of dict-like tasks for board-level diagnostics."""
+    return [dict(_task(**td)) if isinstance(td, dict) else _task(**td) for td in task_dicts]
+
+
+def test_duplicate_dag_fires():
+    """Two active tasks with same root_spec_hash → duplicate DAG."""
+    board_tasks = [
+        _task(id="t_dag1", status="running",
+              root_spec_hash="abc123", decomposition_generation=1),
+        _task(id="t_dag2", status="ready",
+              root_spec_hash="abc123", decomposition_generation=1),
+    ]
+    diags = kd.compute_board_diagnostics(board_tasks, [], [], now=1000)
+    triggered = [d for d in diags if d.kind == "duplicate_dag"]
+    assert len(triggered) == 1
+    assert len(triggered[0].data.get("task_ids", [])) == 2
+
+
+def test_duplicate_dag_silent_unique_hashes():
+    """Different root_spec_hashes should not fire."""
+    board = [
+        _task(id="t_dag1", status="running",
+              root_spec_hash="abc123"),
+        _task(id="t_dag2", status="ready",
+              root_spec_hash="def456"),
+    ]
+    diags = kd.compute_board_diagnostics(board, [], [], now=1000)
+    assert [d for d in diags if d.kind == "duplicate_dag"] == []
+
+
+def test_duplicate_dag_silent_archived():
+    """Archived tasks with same hash is fine — only active statuses count."""
+    board = [
+        _task(id="t_dag1", status="archived",
+              root_spec_hash="abc123"),
+        _task(id="t_dag2", status="ready",
+              root_spec_hash="abc123"),
+    ]
+    diags = kd.compute_board_diagnostics(board, [], [], now=1000)
+    assert [d for d in diags if d.kind == "duplicate_dag"] == []
+
+
+# ---------------------------------------------------------------------------
+# superseded_no_replaced_by — superseded card without replaced_by
+# ---------------------------------------------------------------------------
+
+
+def test_superseded_no_replaced_by_fires():
+    """A superseded card with no superseded_by field."""
+    task = _task(status="done", outcome="superseded", superseded_by=None)
+    diags = kd.compute_task_diagnostics(task, [], [])
+    triggered = [d for d in diags if d.kind == "superseded_no_replaced_by"]
+    assert len(triggered) == 1
+    assert triggered[0].severity == "warning"
+
+
+def test_superseded_no_replaced_by_silent_with_ref():
+    """A superseded card with superseded_by set should not fire."""
+    task = _task(status="done", outcome="superseded",
+                 superseded_by="t_new_card")
+    diags = kd.compute_task_diagnostics(task, [], [])
+    assert [d for d in diags if d.kind == "superseded_no_replaced_by"] == []
+
+
+def test_superseded_no_replaced_by_skips_non_superseded():
+    """Only outcome=superseded tasks should be checked."""
+    task = _task(status="done", outcome="accept", superseded_by=None)
+    diags = kd.compute_task_diagnostics(task, [], [])
+    assert [d for d in diags if d.kind == "superseded_no_replaced_by"] == []
+
+
+# ---------------------------------------------------------------------------
+# cross_board_reference — prose references to tasks on other boards
+# ---------------------------------------------------------------------------
+
+
+def test_cross_board_reference_fires():
+    """Task body mentions t_XXXX ids not present on this board."""
+    # All tasks including the one with the cross-board reference.
+    all_tasks = [
+        _task(id="t_existing1", status="ready"),
+        _task(id="t_existing2", status="ready"),
+        _task(id="t_check1", status="running",
+              title="depends on t_deadbeef99 and t_existing1"),
+    ]
+    diags = kd.compute_board_diagnostics(all_tasks, [], [], now=1000)
+    triggered = [d for d in diags if d.kind == "cross_board_reference"]
+    assert len(triggered) == 1
+    assert "t_deadbeef99" in triggered[0].data.get("phantom_refs", [])
+
+
+def test_cross_board_reference_silent_all_resolved():
+    """All t_XXXX references match existing tasks."""
+    all_tasks = [
+        _task(id="t_task1", status="ready"),
+        _task(id="t_task2", status="ready"),
+        _task(id="t_check1", status="running",
+              title="depends on t_task1 and t_task2"),
+    ]
+    diags = kd.compute_board_diagnostics(all_tasks, [], [], now=1000)
+    assert [d for d in diags if d.kind == "cross_board_reference"] == []
+
+
+# ---------------------------------------------------------------------------
+# live_board_fixture — test/smoke fixtures on live board
+# ---------------------------------------------------------------------------
+
+
+def test_live_board_fixture_fires_test_pattern():
+    """A task created_by matching test fixture patterns."""
+    task = _task(status="ready", created_by="test_auto_review_fixture")
+    diags = kd.compute_task_diagnostics(task, [], [])
+    triggered = [d for d in diags if d.kind == "live_board_fixture"]
+    assert len(triggered) == 1
+    assert triggered[0].severity == "warning"
+
+
+def test_live_board_fixture_silent_normal():
+    """A normal task should not fire."""
+    task = _task(status="ready", created_by="human_operator")
+    diags = kd.compute_task_diagnostics(task, [], [])
+    assert [d for d in diags if d.kind == "live_board_fixture"] == []
+
+
+def test_live_board_fixture_silent_no_created_by():
+    """A task without created_by should not fire."""
+    task = _task(status="ready")
+    diags = kd.compute_task_diagnostics(task, [], [])
+    assert [d for d in diags if d.kind == "live_board_fixture"] == []
+
+
+# ---------------------------------------------------------------------------
+# auto_decompose_human_gate — human/external gates in auto-decompose
+# ---------------------------------------------------------------------------
+
+
+def test_auto_decompose_human_gate_fires():
+    """An auto-decompose flow considering a human_decision gate."""
+    task = _task(status="triage", gate_type="human_decision",
+                 gate_payload={"reason": "needs CEO approval"})
+    config = {"kanban": {"auto_decompose": True}}
+    diags = kd.compute_task_diagnostics(task, [], [], config=config)
+    triggered = [d for d in diags if d.kind == "auto_decompose_human_gate"]
+    assert len(triggered) == 1
+    assert triggered[0].severity == "error"
+
+
+def test_auto_decompose_external_gate_fires():
+    """An auto-decompose flow considering an external_event gate."""
+    task = _task(status="triage", gate_type="external_event",
+                 gate_payload={"reason": "waiting for webhook"})
+    config = {"kanban": {"auto_decompose": True}}
+    diags = kd.compute_task_diagnostics(task, [], [], config=config)
+    triggered = [d for d in diags if d.kind == "auto_decompose_human_gate"]
+    assert len(triggered) == 1
+
+
+def test_auto_decompose_human_gate_silent_no_auto_decompose():
+    """When auto_decompose=False, human gate is expected — no diagnostic."""
+    task = _task(status="triage", gate_type="human_decision")
+    config = {"kanban": {"auto_decompose": False}}
+    diags = kd.compute_task_diagnostics(task, [], [], config=config)
+    assert [d for d in diags if d.kind == "auto_decompose_human_gate"] == []
+
+
+def test_auto_decompose_human_gate_silent_no_gate():
+    """A triage task without a human/ external gate should not fire."""
+    task = _task(status="triage", gate_type=None)
+    config = {"kanban": {"auto_decompose": True}}
+    diags = kd.compute_task_diagnostics(task, [], [], config=config)
+    assert [d for d in diags if d.kind == "auto_decompose_human_gate"] == []

@@ -37,7 +37,7 @@ def board(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _handoff(source="source", ref="abc123", generation=1):
+def _handoff(source="source", ref="abc123def456", generation=1):
     return {
         "handoff_version": 1,
         "producer_task_id": source,
@@ -98,7 +98,7 @@ def test_review_rejects_invalid_handoff_fields(board):
 
 def test_review_rejects_mismatched_producer(board):
     source = kb.create_task(board, title="implement", assignee="coder")
-    h = _handoff(source="wrong-task", ref="abc", generation=1)
+    h = _handoff(source='wrong-task', ref='abc1234', generation=1)
     assert kb.create_review_task(board, source, handoff=h) is None
 
 
@@ -116,7 +116,7 @@ def test_review_is_idempotent_by_artifact_generation_and_ref(board):
     assert board.execute(
         "SELECT COUNT(*) FROM tasks WHERE review_of_task_id=?", (source,)
     ).fetchone()[0] == 1
-    newer = _handoff(ref="def456", generation=2)
+    newer = _handoff(ref='def4567', generation=2)
     assert kb.create_review_task(board, source, handoff=newer) != first
 
 
@@ -168,7 +168,7 @@ def test_accept_updates_source_artifact_generation(board):
     source = kb.create_task(board, title="implement", assignee="coder")
     review = kb.create_review_task(
         board, source,
-        handoff=_handoff(source, ref="abc", generation=3),
+        handoff=_handoff(source, ref='abc1234', generation=3),
         reviewer_profile="reviewer",
     )
     assert kb.complete_review_task(board, review, verdict="ACCEPT")
@@ -193,7 +193,7 @@ def test_accept_of_correction_wakes_original_integration_predicates(board):
     # --- Review 1: NEEDS_CHANGES ---
     review1 = kb.create_review_task(
         board, source,
-        handoff=_handoff(source, ref="abc", generation=1),
+        handoff=_handoff(source, ref='abc1234', generation=1),
         reviewer_profile="reviewer",
     )
     assert kb.complete_review_task(
@@ -218,7 +218,7 @@ def test_accept_of_correction_wakes_original_integration_predicates(board):
     # --- Re-review after correction with generation 2 ---
     review2 = kb.create_review_task(
         board, source,
-        handoff=_handoff(source, ref="def", generation=2),
+        handoff=_handoff(source, ref='def5678', generation=2),
         reviewer_profile="reviewer",
     )
     assert review2 is not None
@@ -245,7 +245,7 @@ def test_needs_changes_creates_correction_task(board):
     source = kb.create_task(board, title="feature", assignee="coder")
     review = kb.create_review_task(
         board, source,
-        handoff=_handoff(source, ref="abc", generation=1),
+        handoff=_handoff(source, ref='abc1234', generation=1),
         reviewer_profile="reviewer",
     )
     assert kb.complete_review_task(
@@ -263,7 +263,7 @@ def test_needs_changes_creates_correction_task(board):
     # (idempotency key guards it)
     review2 = kb.create_review_task(
         board, source,
-        handoff=_handoff(source, ref="abc", generation=1),
+        handoff=_handoff(source, ref='abc1234', generation=1),
         reviewer_profile="reviewer",
     )
     assert review2 == review  # same existing review => no new correction
@@ -282,7 +282,7 @@ def test_needs_changes_does_not_wake_integration(board):
     )
     review = kb.create_review_task(
         board, source,
-        handoff=_handoff(source, ref="abc", generation=1),
+        handoff=_handoff(source, ref='abc1234', generation=1),
         reviewer_profile="reviewer",
     )
     assert kb.complete_review_task(board, review, verdict="NEEDS_CHANGES")
@@ -300,7 +300,7 @@ def test_correction_generation_increment(board):
     # Review 1: gen 1 -> NEEDS_CHANGES
     review1 = kb.create_review_task(
         board, source,
-        handoff=_handoff(source, ref="abc", generation=1),
+        handoff=_handoff(source, ref='abc1234', generation=1),
         reviewer_profile="reviewer",
     )
     assert kb.complete_review_task(board, review1, verdict="NEEDS_CHANGES")
@@ -312,7 +312,7 @@ def test_correction_generation_increment(board):
     # Review 2: gen 2 - permitted because generation is different
     review2 = kb.create_review_task(
         board, source,
-        handoff=_handoff(source, ref="def", generation=2),
+        handoff=_handoff(source, ref='def5678', generation=2),
         reviewer_profile="reviewer",
     )
     assert review2 is not None and review2 != review1
@@ -320,7 +320,7 @@ def test_correction_generation_increment(board):
     # Same generation 2 with same ref returns existing
     dup = kb.create_review_task(
         board, source,
-        handoff=_handoff(source, ref="def", generation=2),
+        handoff=_handoff(source, ref='def5678', generation=2),
         reviewer_profile="reviewer",
     )
     assert dup == review2
@@ -338,7 +338,7 @@ def test_insufficient_evidence_routes_to_producer(board):
     source = kb.create_task(board, title="feature", assignee="coder")
     review = kb.create_review_task(
         board, source,
-        handoff=_handoff(source, ref="abc", generation=1),
+        handoff=_handoff(source, ref='abc1234', generation=1),
         reviewer_profile="reviewer",
     )
     assert kb.complete_review_task(
@@ -388,7 +388,7 @@ def test_generation_limit_routes_to_human_decision(board, monkeypatch):
     # Generation 4 exceeds limit of 3
     assert kb.create_review_task(
         board, source,
-        handoff=_handoff(source, ref="abc", generation=4),
+        handoff=_handoff(source, ref='abc1234', generation=4),
         reviewer_profile="reviewer",
     ) is None
     src = kb.get_task(board, source)
@@ -589,7 +589,7 @@ def test_full_review_workflow_correction_cycle(board):
     # (simulated via create_review_task from producer's kanban_complete)
     review1 = kb.create_review_task(
         board, source,
-        handoff=_handoff(source, ref="abc", generation=1),
+        handoff=_handoff(source, ref='abc1234', generation=1),
         reviewer_profile="reviewer",
     )
     assert review1 is not None
@@ -615,7 +615,7 @@ def test_full_review_workflow_correction_cycle(board):
     # Step 4: Producer fixes and submits gen 2
     review2 = kb.create_review_task(
         board, source,
-        handoff=_handoff(source, ref="def", generation=2),
+        handoff=_handoff(source, ref='def5678', generation=2),
         reviewer_profile="reviewer",
     )
     assert review2 is not None and review2 != review1
@@ -643,3 +643,70 @@ def test_full_review_workflow_correction_cycle(board):
 
     # Step 9: Same verdict on review1 also returns False (already done)
     assert not kb.complete_review_task(board, review1, verdict="NEEDS_CHANGES")
+
+
+# ===========================================================================
+# artifact_ref must be a SHA-256 hash or git commit hash (plan §3.3)
+# ===========================================================================
+
+
+class TestArtifactRefImmutability:
+    """plan §3.3 requires artifact_ref to be a sha256 hash or git commit."""
+
+    VALID_SHA256 = "a" * 64  # 64 hex chars = valid SHA-256
+    VALID_SHORT_COMMIT = "a1b2c3d"  # 7 hex chars = valid short commit
+    VALID_LONG_COMMIT = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"  # 40 hex = full commit
+
+    def test_accepts_sha256_hash(self, board):
+        """A valid 64-char hex string must be accepted as artifact_ref."""
+        source = kb.create_task(board, title="impl", assignee="coder")
+        handoff = _handoff(source, ref=self.VALID_SHA256, generation=1)
+        review = kb.create_review_task(
+            board, source, handoff=handoff, reviewer_profile="reviewer",
+        )
+        assert review is not None, "valid SHA-256 ref should be accepted"
+
+    def test_accepts_short_commit_hash(self, board):
+        """A valid 7-char hex commit hash must be accepted."""
+        source = kb.create_task(board, title="impl", assignee="coder")
+        handoff = _handoff(source, ref=self.VALID_SHORT_COMMIT, generation=1)
+        review = kb.create_review_task(
+            board, source, handoff=handoff, reviewer_profile="reviewer",
+        )
+        assert review is not None, "valid short commit hash should be accepted"
+
+    def test_accepts_long_commit_hash(self, board):
+        """A valid 40-char hex commit hash must be accepted."""
+        source = kb.create_task(board, title="impl", assignee="coder")
+        handoff = _handoff(source, ref=self.VALID_LONG_COMMIT, generation=1)
+        review = kb.create_review_task(
+            board, source, handoff=handoff, reviewer_profile="reviewer",
+        )
+        assert review is not None, "valid long commit hash should be accepted"
+
+    def test_rejects_empty_ref(self, board):
+        """Empty artifact_ref must be rejected."""
+        source = kb.create_task(board, title="impl", assignee="coder")
+        handoff = _handoff(source, ref="", generation=1)
+        review = kb.create_review_task(
+            board, source, handoff=handoff, reviewer_profile="reviewer",
+        )
+        assert review is None, "empty ref must be rejected"
+
+    def test_rejects_arbitrary_non_hash_string(self, board):
+        """A random non-hex string must be rejected as artifact_ref."""
+        source = kb.create_task(board, title="impl", assignee="coder")
+        handoff = _handoff(source, ref="just-a-random-string-not-a-hash", generation=1)
+        review = kb.create_review_task(
+            board, source, handoff=handoff, reviewer_profile="reviewer",
+        )
+        assert review is None, "non-hash string must be rejected"
+
+    def test_rejects_short_hex_string(self, board):
+        """A 5-char hex string is too short for a commit hash — must be rejected."""
+        source = kb.create_task(board, title="impl", assignee="coder")
+        handoff = _handoff(source, ref="abc12", generation=1)
+        review = kb.create_review_task(
+            board, source, handoff=handoff, reviewer_profile="reviewer",
+        )
+        assert review is None, "5-char hex must be rejected (too short for commit)"

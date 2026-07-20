@@ -1000,6 +1000,500 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     )]
 
 
+# ---------------------------------------------------------------------------
+# Task 8 — Autonomous-flow diagnostic rules
+# ---------------------------------------------------------------------------
+
+
+def _rule_repeated_equivalent_blocked(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """A task blocked 3+ times with the same reason and no state change
+    between blocks. Blocks that share the same structured reason pattern
+    without any intervening change in the underlying dependency/state suggest
+    the unblock is not fixing the root cause.
+
+    Threshold: cfg[\"equivalent_blocked_threshold\"] (default 3).
+    """
+    if _task_field(task, "status") != "blocked":
+        return []
+    threshold = _positive_int(cfg.get("equivalent_blocked_threshold"), 3)
+    # Count blocked events with the same reason prefix.
+    blocked_reasons: dict[str, int] = {}
+    block_recurrences = _task_field(task, "block_recurrences", 0) or 0
+    for ev in events:
+        if _event_kind(ev) == "blocked":
+            payload = _parse_payload(ev)
+            reason = str(payload.get("reason", "") or "")
+            # Normalise: use the first 80 chars as a reason fingerprint
+            reason_key = reason[:80] if reason else "__no_reason__"
+            blocked_reasons[reason_key] = blocked_reasons.get(reason_key, 0) + 1
+    most_common_reason = max(blocked_reasons.values(), default=0)
+    if most_common_reason < threshold:
+        return []
+    # A fresh completion/archival after the last block cycle clears the signal.
+    completed_after = any(
+        _event_kind(ev) in ("completed", "archived", "edited")
+        and _event_ts(ev) > (_event_ts([e for e in events if _event_kind(e) == "blocked"][-1]) if any(_event_kind(e) == "blocked" for e in events) else 0)
+        for ev in events
+    )
+    if completed_after:
+        return []
+    return [Diagnostic(
+        kind="repeated_equivalent_blocked",
+        severity="warning",
+        title=f"Blocked {block_recurrences}x with same reason",
+        detail=(
+            f"This task has been blocked {block_recurrences} times without "
+            "a state change between blocks, suggesting the unblock is not "
+            "fixing the root cause. Review the block reasons and consider "
+            "a different intervention."
+        ),
+        actions=_generic_recovery_actions(task, running=False),
+        first_seen_at=now,
+        last_seen_at=now,
+        count=block_recurrences,
+        data={"blocked_count": most_common_reason, "block_recurrences": block_recurrences},
+    )]
+
+
+def _rule_done_reviewer_non_accept(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """A done reviewer task with a non-ACCEPT verdict and a child task
+    waiting for integration. The reviewer completed but the verdict means
+    the producer needs to correct before re-review, yet the integration
+    child may be promoted erroneously by polling logic.
+
+    Only fires when the task is ``done`` with ``review_of_task_id`` set
+    and ``verdict`` is not ``ACCEPT``.
+    """
+    status = _task_field(task, "status")
+    review_of = _task_field(task, "review_of_task_id")
+    verdict = _task_field(task, "verdict")
+    if status != "done" or not review_of or not verdict:
+        return []
+    if verdict == "ACCEPT":
+        return []
+    return [Diagnostic(
+        kind="done_reviewer_non_accept",
+        severity="error",
+        title=f"Reviewer done with {verdict}",
+        detail=(
+            f"Review of {review_of} completed with verdict {verdict}, not ACCEPT. "
+            "The producer needs to correct the artifact and re-submit for review. "
+            "Integration children waiting on ACCEPT remain blocked."
+        ),
+        actions=_generic_recovery_actions(task, running=False),
+        first_seen_at=now,
+        last_seen_at=now,
+        count=1,
+        data={"verdict": verdict, "review_of": review_of},
+    )]
+
+
+def _rule_orphan_review(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """A review task created without an artifact handoff — missing
+    ``artifact_ref`` and/or ``artifact_generation``. A review must reference
+    a frozen artifact to be valid; without one the reviewer has nothing
+    concrete to evaluate.
+
+    Fires when ``review_of_task_id`` is set but ``artifact_ref`` and
+    ``artifact_generation`` are both null.
+    """
+    review_of = _task_field(task, "review_of_task_id")
+    artifact_ref = _task_field(task, "artifact_ref")
+    artifact_gen = _task_field(task, "artifact_generation")
+    if not review_of:
+        return []
+    if artifact_ref and artifact_gen is not None:
+        return []
+    return [Diagnostic(
+        kind="orphan_review",
+        severity="error",
+        title=f"Review of {review_of} lacks artifact handoff",
+        detail=(
+            f"Review task references source {review_of} but has no "
+            "artifact_ref or artifact_generation. Reviews must reference "
+            "a frozen artifact; this review lacks the context needed "
+            "to evaluate the work."
+        ),
+        actions=_generic_recovery_actions(task, running=False),
+        first_seen_at=now,
+        last_seen_at=now,
+        count=1,
+        data={"review_of": review_of},
+    )]
+
+
+def _rule_invalid_workspace(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """A task has an invalid or relative workspace path. Only meaningful
+    for ``dir`` or ``worktree`` workspace kinds — ``scratch`` is always
+    valid (created on demand).
+
+    Checks:
+      - workspace_kind is not scratch, and
+      - workspace_path is relative (not absolute), or
+      - workspace_path is absolute but does not exist on disk.
+    """
+    kind = _task_field(task, "workspace_kind", "scratch") or "scratch"
+    if kind == "scratch":
+        return []
+    path_str = _task_field(task, "workspace_path", None)
+    if not path_str:
+        return []
+    # Check for relative path.
+    import os as _os
+    if not _os.path.isabs(path_str):
+        return [Diagnostic(
+            kind="invalid_workspace",
+            severity="error",
+            title="Relative workspace path is not executable",
+            detail=(
+                f"Workspace kind is {kind!r} but path {path_str!r} is relative. "
+                "Worktree and dir workspaces require an absolute path so the "
+                "dispatcher can resolve the working directory."
+            ),
+            actions=_generic_recovery_actions(task, running=False),
+            first_seen_at=now,
+            last_seen_at=now,
+            count=1,
+            data={"workspace_kind": kind, "workspace_path": path_str, "issue": "relative_path"},
+        )]
+    # Check for non-existent absolute path.
+    if not _os.path.isdir(path_str):
+        return [Diagnostic(
+            kind="invalid_workspace",
+            severity="error",
+            title="Workspace path does not exist on disk",
+            detail=(
+                f"Workspace path {path_str!r} does not exist on the filesystem. "
+                "The worker will fail to enter the working directory."
+            ),
+            actions=_generic_recovery_actions(task, running=False),
+            first_seen_at=now,
+            last_seen_at=now,
+            count=1,
+            data={"workspace_kind": kind, "workspace_path": path_str, "issue": "not_found"},
+        )]
+    return []
+
+
+def _rule_missing_skill(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """A task has a ``skills`` JSON array listing skills required by the
+    profile, but one or more skills is not installed or disabled on the
+    assigned profile.
+
+    Checks ``skills`` against the profile's skill directory. Only fires
+    when ``skills`` is set and at least one skill name cannot be resolved.
+    """
+    skills_raw = _task_field(task, "skills", None)
+    if not skills_raw:
+        return []
+    assignee = _task_field(task, "assignee", "")
+    if not assignee:
+        return []
+    # Parse the JSON skill list.
+    if isinstance(skills_raw, str):
+        try:
+            import json as _json
+            skill_list = _json.loads(skills_raw)
+        except Exception:
+            return []
+    elif isinstance(skills_raw, (list, tuple)):
+        skill_list = list(skills_raw)
+    else:
+        skill_list = []
+    if not skill_list:
+        return []
+    # Resolve skill paths for the assigned profile.
+    from hermes_constants import get_hermes_home
+    # If the skills directory doesn't exist (test environment, not-yet-set-up
+    # profile), we cannot verify skills — suppress to avoid false positives.
+    profile_home = get_hermes_home() / "skills"
+    if not profile_home.is_dir():
+        return []
+    missing = []
+    for skill_name in skill_list:
+        skill_name = str(skill_name).strip()
+        if not skill_name:
+            continue
+        # Search for the skill anywhere under the skills directory tree
+        # (handles category subdirectories like software-development/tdd).
+        found = any(
+            skill_path.is_dir() and (skill_path / "SKILL.md").exists()
+            for skill_path in profile_home.rglob(skill_name)
+        )
+        if not found:
+            missing.append(skill_name)
+    if not missing:
+        return []
+    return [Diagnostic(
+        kind="missing_skill",
+        severity="error",
+        title=f"Skill(s) not found for profile {assignee}",
+        detail=(
+            f"Task requires skill(s): {', '.join(missing)} but they are not "
+            f"installed or enabled for profile {assignee!r}. "
+            "The worker may fail to load required context."
+        ),
+        actions=_generic_recovery_actions(task, running=False),
+        first_seen_at=now,
+        last_seen_at=now,
+        count=len(missing),
+        data={"missing_skills": missing, "assignee": assignee, "requested_skills": skill_list},
+    )]
+
+
+def _rule_superseded_no_replaced_by(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """A task marked as ``superseded`` (outcome=superseded) without a
+    ``superseded_by`` reference to the replacing task. This means the
+    supersession intent is recorded but the lineage is broken — no one
+    can trace from this card to what replaced it.
+
+    Fires only when ``outcome`` == ``superseded`` and ``superseded_by`` is
+    null or empty.
+    """
+    outcome = _task_field(task, "outcome", None)
+    if outcome != "superseded":
+        return []
+    superseded_by = _task_field(task, "superseded_by", None)
+    if superseded_by:
+        return []
+    return [Diagnostic(
+        kind="superseded_no_replaced_by",
+        severity="warning",
+        title="Superseded task has no replacement reference",
+        detail=(
+            "This task was superseded but the ``superseded_by`` field is empty. "
+            "Without a pointer to the replacing task, the supersession lineage "
+            "is broken and the new responsible card cannot be discovered. "
+            "Manually set ``superseded_by`` to the replacing task id."
+        ),
+        actions=_generic_recovery_actions(task, running=False),
+        first_seen_at=now,
+        last_seen_at=now,
+        count=1,
+        data={"outcome": "superseded"},
+    )]
+
+
+def _rule_live_board_fixture(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """Detect likely live-board test fixtures by inspecting ``created_by``.
+    Tasks created by test/smoke/fixture patterns that ended up on a live
+    board (non-temporary DB) pollute production data.
+
+    Known test patterns in ``created_by``:
+      - Starts with ``test_``
+      - Contains ``fixture``, ``smoke_test``, ``integration_test``
+      - ``HERMES_KANBAN_TEST`` correlation marker
+    """
+    created_by = _task_field(task, "created_by", None)
+    if not created_by:
+        return []
+    created_by = str(created_by)
+    test_indicators = [
+        created_by.startswith("test_"),
+        "fixture" in created_by.lower(),
+        "smoke_test" in created_by.lower(),
+        "integration_test" in created_by.lower(),
+        "HERMES_KANBAN_TEST" in created_by,
+        "pytest" in created_by.lower(),
+        "conftest" in created_by.lower(),
+    ]
+    if not any(test_indicators):
+        return []
+    return [Diagnostic(
+        kind="live_board_fixture",
+        severity="warning",
+        title="Possible test/smoke fixture on live board",
+        detail=(
+            f"This task was created_by {created_by!r}, which matches test/smoke "
+            "fixture patterns. Test-created tasks on a live board pollute "
+            "production data and may trigger unintended dispatcher behaviour."
+        ),
+        actions=_generic_recovery_actions(task, running=False),
+        first_seen_at=now,
+        last_seen_at=now,
+        count=1,
+        data={"created_by": created_by},
+    )]
+
+
+def _rule_auto_decompose_human_gate(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """A task with a human_decision or external_event gate_type is still
+    in the auto-decompose flow (status=triage and auto_decompose=True).
+    Human/external gates are sticky and must never be auto-resolved;
+    the auto-decomposer should skip these tasks and leave them for
+    human/operator handling.
+
+    Fires only when:
+      - task status == triage
+      - gate_type in (human_decision, external_event)
+      - auto_decompose is True (determined from config)
+    Config-context is required; pass {} from tests to keep the rule silent.
+    """
+    if _task_field(task, "status") != "triage":
+        return []
+    gate_type = _task_field(task, "gate_type", None)
+    if not gate_type:
+        return []
+    # Config context is required; suppress without it.
+    kanban_cfg = cfg.get("kanban") if isinstance(cfg, dict) else None
+    if not isinstance(kanban_cfg, dict):
+        return []
+    auto_decompose = bool(kanban_cfg.get("auto_decompose", True))
+    if not auto_decompose:
+        return []
+    if gate_type in ("human_decision",):
+        gate_label = "human decision"
+    elif gate_type in ("external_event",):
+        gate_label = "external event"
+    else:
+        return []
+    return [Diagnostic(
+        kind="auto_decompose_human_gate",
+        severity="error",
+        title=f"{gate_label.title()} gate in auto-decompose flow",
+        detail=(
+            f"This triage task has a {gate_type} gate type, which is sticky "
+            "and must never be auto-resolved. The auto-decomposer should not "
+            "be processing this task — a human or external trigger is needed. "
+            "Disable auto_decompose or change the gate type."
+        ),
+        actions=_generic_recovery_actions(task, running=False),
+        first_seen_at=now,
+        last_seen_at=now,
+        count=1,
+        data={"gate_type": gate_type, "auto_decompose": True},
+    )]
+
+
+# ---------------------------------------------------------------------------
+# Board-level rule helpers and diagnostics
+# ---------------------------------------------------------------------------
+
+
+def _scan_t_hex_refs(text: str) -> list[str]:
+    """Extract all ``t_<hex>`` task ids from a string."""
+    import re
+    if not text:
+        return []
+    return re.findall(r't_[a-f0-9]{8,}', text)
+
+
+_BOARD_ACTIVE_STATUSES = {"todo", "ready", "running", "blocked", "review", "triage"}
+
+
+def _board_rule_duplicate_dag(board_tasks, now, cfg) -> list[Diagnostic]:
+    """Detect duplicate active DAGs: two or more non-archived/non-done tasks
+    sharing the same ``root_spec_hash``. Indicates the same root was
+    decomposed twice, creating overlapping child sets.
+    """
+    # Group active (non-terminal) tasks by root_spec_hash.
+    by_hash: dict[str, list[str]] = {}
+    for t in board_tasks:
+        h = _task_field(t, "root_spec_hash", None)
+        if not h:
+            continue
+        status = _task_field(t, "status", "")
+        if status not in _BOARD_ACTIVE_STATUSES:
+            continue
+        by_hash.setdefault(h, []).append(_task_field(t, "id", "?"))
+    out: list[Diagnostic] = []
+    for h, ids in by_hash.items():
+        if len(ids) >= 2:
+            out.append(Diagnostic(
+                kind="duplicate_dag",
+                severity="error",
+                title=f"Duplicate active DAG for root spec {h[:12]}...",
+                detail=(
+                    f"Multiple active tasks ({len(ids)}) share the same root "
+                    f"specification hash {h[:16]}..., indicating the same root was "
+                    "decomposed more than once. The duplicate DAG may cause "
+                    "overlapping child sets and redundant work."
+                ),
+                actions=[],
+                first_seen_at=now,
+                last_seen_at=now,
+                count=len(ids),
+                data={"root_spec_hash": h, "task_ids": ids},
+            ))
+    return out
+
+
+def _board_rule_cross_board_reference(board_tasks, now, cfg) -> list[Diagnostic]:
+    """Detect prose references to ``t_<hex>`` ids in task titles/bodies
+    that don't resolve to any task on the current board. These are likely
+    cross-board references that ordinary workers cannot access.
+    """
+    existing_ids = {_task_field(t, "id") for t in board_tasks if _task_field(t, "id")}
+    out: list[Diagnostic] = []
+    for t in board_tasks:
+        tid = _task_field(t, "id")
+        title = str(_task_field(t, "title") or "")
+        body = str(_task_field(t, "body") or "")
+        text = f"{title} {body}"
+        refs = _scan_t_hex_refs(text)
+        phantom = sorted(set(refs) - existing_ids)
+        if phantom:
+            out.append(Diagnostic(
+                kind="cross_board_reference",
+                severity="warning",
+                title=f"Task {tid} references unknown task ids",
+                detail=(
+                    f"Task {tid} mentions task ids that don't exist on this board: "
+                    f"{', '.join(phantom)}. These are likely cross-board references "
+                    "that an ordinary worker cannot resolve."
+                ),
+                actions=[],
+                first_seen_at=now,
+                last_seen_at=now,
+                count=len(phantom),
+                data={"source_task": tid, "phantom_refs": phantom},
+            ))
+    return out
+
+
+# Board-level rules registry.
+_BOARD_RULES = [
+    _board_rule_duplicate_dag,
+    _board_rule_cross_board_reference,
+]
+
+
+def compute_board_diagnostics(
+    board_tasks: list,
+    events_by_task: Optional[dict[str, list]] = None,
+    runs_by_task: Optional[dict[str, list]] = None,
+    *,
+    now: Optional[int] = None,
+    config: Optional[dict] = None,
+) -> list[Diagnostic]:
+    """Run board-level diagnostics that need visibility across all tasks.
+
+    Accepts:
+      - board_tasks: list of task dicts / Rows (all non-archived tasks)
+      - events_by_task: optional dict mapping task_id -> events
+      - runs_by_task: optional dict mapping task_id -> runs
+
+    Returns a severity-sorted list of Diagnosics scoped to the board.
+    """
+    now_ts = int(now if now is not None else time.time())
+    config = config or {}
+    cfg = {**DEFAULT_CONFIG, **config}
+    out: list[Diagnostic] = []
+    for rule in _BOARD_RULES:
+        try:
+            out.extend(rule(board_tasks, now_ts, cfg))
+        except Exception:
+            continue
+    severity_idx = {s: i for i, s in enumerate(SEVERITY_ORDER)}
+    out.sort(
+        key=lambda d: (
+            -severity_idx.get(d.severity, -1),
+            -(d.last_seen_at or 0),
+        )
+    )
+    return out
+
+
 # Registry — order matters: rules higher on the list render first when
 # severity ties. Add new rules here.
 _RULES: list[RuleFn] = [
@@ -1011,6 +1505,15 @@ _RULES: list[RuleFn] = [
     _rule_stuck_in_blocked,
     _rule_block_unblock_cycling,
     _rule_stranded_in_ready,
+    # Task 8 autonomous-flow diagnostics
+    _rule_repeated_equivalent_blocked,
+    _rule_done_reviewer_non_accept,
+    _rule_orphan_review,
+    _rule_invalid_workspace,
+    _rule_missing_skill,
+    _rule_superseded_no_replaced_by,
+    _rule_live_board_fixture,
+    _rule_auto_decompose_human_gate,
 ]
 
 
@@ -1025,6 +1528,18 @@ DIAGNOSTIC_KINDS = (
     "stuck_in_blocked",
     "block_unblock_cycling",
     "stranded_in_ready",
+    # Task 8 autonomous-flow diagnostics
+    "repeated_equivalent_blocked",
+    "done_reviewer_non_accept",
+    "orphan_review",
+    "invalid_workspace",
+    "missing_skill",
+    "superseded_no_replaced_by",
+    "live_board_fixture",
+    "auto_decompose_human_gate",
+    # Board-level diagnostics
+    "duplicate_dag",
+    "cross_board_reference",
 )
 
 
@@ -1040,6 +1555,8 @@ DEFAULT_CONFIG = {
     # signal is dominated by tasks that are about to be claimed on the
     # next dispatcher tick (default 60s) and would just be noise.
     "stranded_threshold_seconds": 30 * 60,
+    # Task 8 autonomous-flow thresholds
+    "equivalent_blocked_threshold": 3,
 }
 
 

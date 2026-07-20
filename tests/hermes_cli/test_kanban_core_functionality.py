@@ -1136,7 +1136,9 @@ def test_heartbeat_on_running_task(kanban_home):
         events = kb.list_events(conn, tid)
         hb = [e for e in events if e.kind == "heartbeat"]
         assert len(hb) == 1
-        assert hb[0].payload == {"note": "step 3/10"}
+        pl = hb[0].payload
+        assert pl is not None
+        assert pl.get("note") == "step 3/10"
     finally:
         conn.close()
 
@@ -1225,7 +1227,9 @@ def test_spawned_event_emitted_with_pid(kanban_home, all_assignees_spawnable):
         events = kb.list_events(conn, tid)
         spawned = [e for e in events if e.kind == "spawned"]
         assert len(spawned) == 1
-        assert spawned[0].payload == {"pid": 98765}
+        pl = spawned[0].payload
+        assert pl is not None
+        assert pl.get("pid") == 98765
     finally:
         conn.close()
 

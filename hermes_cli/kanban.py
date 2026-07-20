@@ -496,6 +496,34 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         help="Emit JSON (structured) instead of the default human table",
     )
 
+    # --- reconcile (diagnose + repair) ---
+    p_reconcile = sub.add_parser(
+        "reconcile",
+        help="Diagnose and repair board-level issues (dry-run by default)",
+        description=(
+            "Run the autonomous-flow reconciler: scan all tasks for known "
+            "issues, report findings as JSON or human-readable text, and "
+            "optionally apply deterministic metadata-only repairs. "
+            "Dry-run is the default — use --apply to mutate."
+        ),
+    )
+    p_reconcile.add_argument(
+        "--apply", action="store_true",
+        help="Apply deterministic repairs (default: dry-run only)",
+    )
+    p_reconcile.add_argument(
+        "--idempotency-key", default=None,
+        help="Idempotency key for apply mode (prevents double-application)",
+    )
+    p_reconcile.add_argument(
+        "--backup-path", default=None,
+        help="Path where the DB was backed up before applying repairs",
+    )
+    p_reconcile.add_argument(
+        "--json", action="store_true",
+        help="Emit JSON output instead of human-readable summary",
+    )
+
     # --- link / unlink ---
     p_link = sub.add_parser("link", help="Add a parent->child dependency")
     p_link.add_argument("parent_id")
@@ -947,6 +975,7 @@ def kanban_command(args: argparse.Namespace) -> int:
             "reassign": _cmd_reassign,
             "diagnostics": _cmd_diagnostics,
             "diag":     _cmd_diagnostics,
+            "reconcile": _cmd_reconcile,
             "link":     _cmd_link,
             "unlink":   _cmd_unlink,
             "claim":    _cmd_claim,
@@ -1793,6 +1822,66 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                 if a.suggested:
                     print(f"       → {a.label}")
         print()
+    return 0
+
+
+def _cmd_reconcile(args: argparse.Namespace) -> int:
+    """Run the autonomous-flow reconciler: diagnose and optionally repair."""
+    from hermes_cli import kanban_reconcile as kr
+    from hermes_cli.config import load_config
+
+    config = load_config()
+
+    with kb.connect_closing() as conn:
+        result = kr.reconcile(
+            conn,
+            dry_run=not getattr(args, "apply", False),
+            idempotency_key=getattr(args, "idempotency_key", None),
+            backup_path=getattr(args, "backup_path", None),
+            config=config,
+        )
+
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+        return 0
+
+    # Human-readable output.
+    findings = result.get("findings", [])
+    mutations = result.get("mutations", 0)
+    dry_run = result.get("dry_run", True)
+
+    if dry_run:
+        print(f"DRY RUN — no mutations applied")
+    else:
+        print(f"Applied {mutations} repair(s)")
+
+    if not findings:
+        print("No issues found on this board.")
+        return 0
+
+    sev_marker = {"warning": "⚠", "error": "!!", "critical": "!!!"}
+    print(f"\n{len(findings)} finding(s):\n")
+    for f in findings:
+        sev = f.get("severity", "?")
+        marker = sev_marker.get(sev, "?")
+        kind = f.get("kind", "?")
+        title = f.get("title", "?")
+        task_id = f.get("task_id", "?")
+        print(f"  {marker} [{sev}] {kind} on {task_id}: {title}")
+
+    if result.get("repairs"):
+        print(f"\n{len(result['repairs'])} repair(s) applied:\n")
+        for rp in result["repairs"]:
+            task_id = rp.get("task_id", "?")
+            action = rp.get("action", "?")
+            detail = rp.get("detail", "")
+            print(f"  {task_id}: {action} — {detail}")
+
+    if result.get("skipped"):
+        print(f"\n{len(result['skipped'])} task(s) skipped (sticky gate):")
+        for s in result["skipped"]:
+            print(f"  {s.get('task_id', '?')}: gate_type={s.get('gate_type', '?')}")
+
     return 0
 
 

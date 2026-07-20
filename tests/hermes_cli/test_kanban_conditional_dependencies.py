@@ -175,14 +175,18 @@ def test_relink_normalizes_semantically_identical_legacy_predicates(kanban_home)
             if event.kind == "linked"
         ]
         assert len(linked) == 1
-        assert linked[0].payload == {
+        pl = linked[0].payload
+        assert pl is not None
+        # The payload now includes actor provenance fields; check subset.
+        for k, v in {
             "parent": parent,
             "child": child,
             "conditional": True,
             "required_status": "done",
             "required_outcomes": ["accept", "needs_changes"],
             "required_artifact_generation": 0,
-        }
+        }.items():
+            assert pl.get(k) == v, f"payload.{k} mismatch: {pl}"
 
 
 @pytest.mark.parametrize(

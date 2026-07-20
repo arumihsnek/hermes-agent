@@ -332,7 +332,9 @@ def test_outcome_change_event_wakes_waiter(kanban_home: Path) -> None:
         assert kb.get_task(conn, child).status == "ready"
         changed = [e for e in kb.list_events(conn, parent) if e.kind == "outcome_changed"]
         assert len(changed) == 1
-        assert changed[0].payload == {"outcome": "accept"}
+        pl = changed[0].payload
+        assert pl is not None
+        assert pl.get("outcome") == "accept"
 
 
 def test_artifact_change_does_not_wake_outcome_only_waiter(kanban_home: Path) -> None:

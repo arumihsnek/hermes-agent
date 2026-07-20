@@ -406,7 +406,10 @@ def test_schedule_task_parks_time_delay_without_dispatching(kanban_home):
         assert kb.claim_task(conn, t) is None
 
         events = kb.list_events(conn, t)
-        assert any(e.kind == "scheduled" and e.payload == {"reason": "run next week"} for e in events)
+        scheduled = [e for e in events if e.kind == "scheduled"]
+        assert len(scheduled) >= 1
+        assert scheduled[0].payload is not None
+        assert scheduled[0].payload.get("reason") == "run next week"
 
 
 def test_unblock_scheduled_rechecks_parent_gate(kanban_home):

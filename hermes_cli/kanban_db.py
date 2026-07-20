@@ -92,6 +92,10 @@ from typing import Any, Iterable, Optional
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 from toolsets import get_toolset_names
 
+# Actor authorization — every public mutating function checks
+# task-scoped identity before writing (see kanban_actor.py).
+from hermes_cli import kanban_actor as _ka
+
 _log = logging.getLogger(__name__)
 
 
@@ -2483,7 +2487,12 @@ def write_txn(conn: sqlite3.Connection):
     The explicit ROLLBACK on exception is wrapped in try/except so that
     a SQLite auto-rollback (which leaves no active transaction) does not
     shadow the original exception with a spurious rollback error.
+
+    Before beginning the transaction, checks the board-isolation
+    invariant: when ``HERMES_KANBAN_TEST`` is set, the resolved DB path
+    must be inside ``HERMES_HOME``.
     """
+    _ka.guard_board_isolation()
     _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
     try:
         yield conn
@@ -2777,6 +2786,16 @@ def create_task(
     if not project_repo:
         _creation_preflight_workspace(workspace_kind, workspace_path)
 
+    # Authorization: a worker may only create children under their own task.
+    ctx = _ka.resolve_actor_context()
+    if ctx.is_worker():
+        own_parent = any(p == ctx.task_id for p in iter(parents or ()))
+        if not own_parent:
+            raise _ka.ActorAuthorizationError(
+                f"worker scoped to task {ctx.task_id} cannot create a "
+                f"top-level task or a child under another task"
+            )
+
     # Retry once on the extremely unlikely id collision.
     for attempt in range(2):
         task_id = _new_task_id()
@@ -2988,6 +3007,7 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
     Refuses to reassign a task that's currently running (claim_lock set).
     Reassign after the current run completes if needed.
     """
+    _ka.authorize_operation(task_id, "assign")
     profile = _canonical_assignee(profile)
     with write_txn(conn):
         row = conn.execute(
@@ -3142,6 +3162,7 @@ def link_tasks(
     required_outcomes: Optional[Iterable[str]] = None,
     required_artifact_generation: Optional[int] = None,
 ) -> None:
+    _ka.authorize_operation(parent_id, "link_child")
     if parent_id == child_id:
         raise ValueError("a task cannot depend on itself")
     status, outcomes, generation = _normalize_link_predicates(
@@ -3638,6 +3659,7 @@ def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
 
 
 def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
+    _ka.authorize_operation(parent_id, "unlink")
     with write_txn(conn):
         cur = conn.execute(
             "DELETE FROM task_links WHERE parent_id = ? AND child_id = ?",
@@ -3700,6 +3722,7 @@ def add_comment(
         raise ValueError("comment body is required")
     if not author or not author.strip():
         raise ValueError("comment author is required")
+    _ka.authorize_operation(task_id, "comment")
     now = int(time.time())
     with write_txn(conn):
         if not conn.execute(
@@ -3885,8 +3908,20 @@ def _append_event(
     events by attempt. For events that aren't scoped to a single run
     (task created/edited/archived, dependency promotion) leave it None
     and the row carries NULL.
+
+    Every event payload is automatically stamped with actor provenance
+    (``actor_profile``, ``actor_task_id``, ``actor_scope``) from the
+    current process environment.
     """
     now = int(time.time())
+    # Stamp actor provenance into the payload before serialization.
+    provenance = _ka.actor_event_payload()
+    if payload is not None:
+        # Never overwrite explicit provenance values set by the caller.
+        for k, v in provenance.items():
+            payload.setdefault(k, v)
+    else:
+        payload = provenance
     pl = json.dumps(payload, ensure_ascii=False) if payload else None
     conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
@@ -4362,6 +4397,7 @@ def heartbeat_claim(
     Workers that know they'll exceed 15 minutes should call this every
     few minutes to keep ownership.
     """
+    _ka.authorize_operation(task_id, "heartbeat")
     expires = int(time.time()) + _resolve_claim_ttl_seconds(ttl_seconds)
     lock = claimer or _claimer_id()
     with write_txn(conn):
@@ -4545,6 +4581,7 @@ def reclaim_task(
     Returns True if a reclaim happened, False if the task isn't in a
     reclaimable state (not running, or doesn't exist).
     """
+    _ka.authorize_operation(task_id, "reclaim")
     row = conn.execute(
         "SELECT status, claim_lock, worker_pid FROM tasks WHERE id = ?",
         (task_id,),
@@ -4800,6 +4837,7 @@ def complete_task(
     and never blocks.
     """
     outcome = _normalize_task_outcome(outcome, allow_none=True)
+    _ka.authorize_operation(task_id, "complete")
     if artifact_generation is not None and (
         isinstance(artifact_generation, bool)
         or not isinstance(artifact_generation, int)
@@ -5432,13 +5470,45 @@ _HANDOFF_FIELDS = {
 }
 
 
+# Minimum git commit hash length (7 hex chars) — per git core and plan §3.3
+_MIN_COMMIT_HASH_LEN = 7
+# Maximum git commit hash length (40 hex chars for full SHA-1)
+_MAX_COMMIT_HASH_LEN = 40
+# SHA-256 hash length (64 hex chars)
+_SHA256_HASH_LEN = 64
+
+
+def _validate_artifact_ref(ref: Any) -> bool:
+    """Validate that artifact_ref is a SHA-256 hash or git commit hash.
+
+    Per plan §3.3, artifact_ref must be either:
+    - A SHA-256 hash: exactly 64 hex characters
+    - A git commit hash: 7-40 hex characters (short or full)
+
+    Returns True if valid, False otherwise.
+    """
+    if not isinstance(ref, str) or not ref.strip():
+        return False
+    ref = ref.strip()
+    # Must be all hex characters (lowercase a-f, digits 0-9)
+    if not all(c in "0123456789abcdef" for c in ref):
+        return False
+    n = len(ref)
+    # Accept SHA-256 (64 hex chars) or commit hash (7-40 hex chars)
+    if n == _SHA256_HASH_LEN:
+        return True
+    if _MIN_COMMIT_HASH_LEN <= n <= _MAX_COMMIT_HASH_LEN:
+        return True
+    return False
+
+
 def _validate_review_handoff(source_task_id: str, handoff: Any) -> Optional[dict]:
     if not isinstance(handoff, dict) or not _HANDOFF_FIELDS.issubset(handoff):
         return None
     if handoff.get("handoff_version") != 1 or handoff.get("producer_task_id") != source_task_id:
         return None
     ref, generation = handoff.get("artifact_ref"), handoff.get("artifact_generation")
-    if not isinstance(ref, str) or not ref.strip() or isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+    if not _validate_artifact_ref(ref) or isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
         return None
     workspace = handoff.get("workspace")
     if not isinstance(workspace, dict) or not workspace.get("kind") or not workspace.get("path"):
@@ -5570,7 +5640,7 @@ def complete_review_task(
             _wake_dependency_waiters_for_task(conn, source_id)
     if verdict == "ACCEPT":
         recompute_ready(conn)
-    elif verdict == "NEEDS_CHANGES":
+    elif verdict in ("NEEDS_CHANGES", "INSUFFICIENT_EVIDENCE"):
         source = get_task(conn, review["review_of_task_id"])
         if source:
             create_task(conn, title=f"Correct: {source.title or source.id}",
@@ -5771,6 +5841,7 @@ def block_task(
     Returns True on any successful transition (to ``blocked``, ``todo``, or
     ``triage``), False when the task wasn't in a blockable state.
     """
+    _ka.authorize_operation(task_id, "block")
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(
             f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None"
@@ -6062,6 +6133,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
     runs invariant (``current_run_id IS NULL`` ⇔ run row in terminal
     state) holds for the rest of this function's lifetime.
     """
+    _ka.authorize_operation(task_id, "unblock")
     now = int(time.time())
     with write_txn(conn):
         gate = conn.execute(
@@ -6690,6 +6762,7 @@ def decompose_triage_task(
 
 
 def archive_task(conn: sqlite3.Connection, task_id: str) -> bool:
+    _ka.authorize_operation(task_id, "archive")
     with write_txn(conn):
         cur = conn.execute(
             "UPDATE tasks SET status = 'archived', "
@@ -7255,7 +7328,12 @@ class DispatchResult:
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released back to ``ready`` WITHOUT
     counting a failure. These never trip the circuit breaker — a long quota
-    window just makes the task bounce cheaply until the window clears."""
+    window will just keep skipping the task on each dispatch tick, so we
+    expose them here for telemetry / human debugging."""
+    manifest_failures: list[tuple[str, str, str]] = field(default_factory=list)
+    """Tasks skipped because the assigned profile's kanban capability manifest
+    is invalid (not auto_routable or has no capabilities). Each entry is
+    ``(task_id, profile_name, error_message)``."""
     skipped_locked: bool = False
     """True when this tick was skipped because another process already held
     the board's dispatch lock (issue #35240). A losing dispatcher does no
@@ -7566,6 +7644,7 @@ def heartbeat_worker(
     Returns True on success, False if the task is not in a state that
     should be heartbeating (not running, or claim expired).
     """
+    _ka.authorize_operation(task_id, "heartbeat")
     now = int(time.time())
     with write_txn(conn):
         if expected_run_id is None:
@@ -8743,6 +8822,20 @@ def _dispatch_once_locked(
             # of human-pulled work.
             result.skipped_nonspawnable.append(row["id"])
             continue
+        # Profile capability manifest validation: before spawning,
+        # verify the assigned profile has a valid kanban manifest.
+        # This is a non-blocking check — the task is still spawned even
+        # if the manifest is missing or incomplete, because the profile
+        # may have been explicitly assigned (not auto-routed). We log
+        # the failure for diagnostics and append it to manifest_failures
+        # for telemetry, but do NOT skip the task.
+        try:
+            from hermes_cli.kanban_preflight import validate_profile_manifest_preflight
+            pm_result = validate_profile_manifest_preflight(row_assignee)
+            if not pm_result.ok:
+                result.manifest_failures.append((row["id"], row_assignee, "; ".join(pm_result.errors)))
+        except Exception:
+            pass
         # Per-profile concurrency cap (#21582): even if there's global
         # headroom, refuse to spawn for an assignee that's already at
         # its in-flight cap. Prevents one profile's local model / API
