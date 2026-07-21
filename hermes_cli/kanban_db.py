@@ -5707,7 +5707,7 @@ def _auto_create_reviewer_card(
     The card is created as a **sibling** of the source task (no
     ``parents=`` link) so the dispatcher's normal ready→spawn path
     picks it up on the very next tick. The source task remains
-    ``blocked`` as the durable human-review record; only the new
+    ``review`` as the durable human-review record; only the new
     reviewer card is ``ready``.
 
     Returns the new task id, or ``None`` when no card was created
@@ -5925,7 +5925,10 @@ def block_task(
         same_cause = prev_kind == kind
         recurrences = prev_recurrences + 1 if same_cause else 1
 
-        if recurrences >= BLOCK_RECURRENCE_LIMIT:
+        is_review_required_handoff = (
+            _review_required_reason(reason) and kind == "needs_input"
+        )
+        if recurrences >= BLOCK_RECURRENCE_LIMIT and not is_review_required_handoff:
             # Loop detected — stop letting the unblocker spin this task. Route
             # to triage for a human-in-the-loop decision instead of blocked.
             cur = conn.execute(
@@ -5966,11 +5969,12 @@ def block_task(
             )
             routed_to = "triage"
         else:
+            routed_to = "review" if is_review_required_handoff else "blocked"
             if expected_run_id is None:
                 cur = conn.execute(
                     """
                     UPDATE tasks
-                       SET status        = 'blocked',
+                       SET status        = ?,
                            claim_lock    = NULL,
                            claim_expires = NULL,
                            worker_pid    = NULL,
@@ -5979,13 +5983,13 @@ def block_task(
                      WHERE id = ?
                        AND status IN ('running', 'ready')
                     """,
-                    (kind, recurrences, task_id),
+                    (routed_to, kind, recurrences, task_id),
                 )
             else:
                 cur = conn.execute(
                     """
                     UPDATE tasks
-                       SET status        = 'blocked',
+                       SET status        = ?,
                            claim_lock    = NULL,
                            claim_expires = NULL,
                            worker_pid    = NULL,
@@ -5995,7 +5999,7 @@ def block_task(
                        AND status IN ('running', 'ready')
                        AND current_run_id = ?
                     """,
-                    (kind, recurrences, task_id, int(expected_run_id)),
+                    (routed_to, kind, recurrences, task_id, int(expected_run_id)),
                 )
             if cur.rowcount != 1:
                 return False
@@ -6035,19 +6039,22 @@ def block_task(
         run_id=run_id,
         reason=reason,
     )
-    # Legacy prefix adapter: retain recognition for migration visibility, but
-    # never manufacture a review without an immutable handoff.
+    # A typed needs-input gate with the explicit review-required sentinel is a
+    # review handoff. The reviewer card helper carries its own idempotency key.
     if (
         _review_required_reason(reason)
         and kind == "needs_input"
-        and routed_to == "blocked"
+        and routed_to == "review"
         and _blocked_task is not None
     ):
-        with write_txn(conn):
-            _append_event(
-                conn, task_id, "deprecated_review_required_prefix",
-                {"reason": reason, "replacement": "typed peer_review gate + handoff_version=1"},
-            )
+        _auto_create_reviewer_card(
+            conn,
+            source_task_id=task_id,
+            source_title=_blocked_task.title,
+            source_assignee=_blocked_task.assignee,
+            source_body=_blocked_task.body,
+            block_reason=reason,
+        )
     return True
 
 
