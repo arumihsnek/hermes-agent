@@ -5654,11 +5654,10 @@ def complete_review_task(
 
 # Sentinel string that worker and operator ``kanban_block`` calls
 # prefix the reason with to signal "this is a review handoff, please
-# auto-create a reviewer card." Matched case-insensitively and
-# tolerates the trailing-colon and whitespace variations workers have
-# historically emitted ("review-required", "Review-Required: ",
-# "REVIEW-REQUIRED ...").
-_REVIEW_REQUIRED_PREFIX = "review-required"
+# auto-create a reviewer card." Matched case-insensitively, but the
+# colon is required so lookalikes such as ``review-requiredness`` do
+# not gain the privileged review-routing behavior.
+_REVIEW_REQUIRED_PREFIX = "review-required:"
 
 
 def _review_required_reason(reason: Optional[str]) -> bool:
