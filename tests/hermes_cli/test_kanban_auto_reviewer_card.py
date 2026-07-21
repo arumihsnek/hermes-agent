@@ -1,9 +1,10 @@
-"""Deprecated ``review-required:`` prefix compatibility tests."""
+"""``review-required:`` worker handoff routing tests."""
 from pathlib import Path
 
 import pytest
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import profiles
 
 
 @pytest.fixture
@@ -17,18 +18,30 @@ def board(tmp_path, monkeypatch):
         yield conn
 
 
-def test_legacy_review_prefix_never_bypasses_immutable_handoff(board):
+def test_review_required_needs_input_routes_to_review_and_creates_card_idempotently(board, monkeypatch):
+    monkeypatch.setattr(profiles, "profile_exists", lambda profile: profile == "reviewer")
     source = kb.create_task(board, title="fix", assignee="coder")
     with kb.write_txn(board):
         board.execute("UPDATE tasks SET status='ready' WHERE id=?", (source,))
     assert kb.claim_task(board, source, claimer="coder")
     assert kb.block_task(board, source, reason="review-required: inspect", kind="needs_input")
-    assert board.execute("SELECT COUNT(*) FROM tasks WHERE review_of_task_id=?", (source,)).fetchone()[0] == 0
-    event = board.execute(
-        "SELECT payload FROM task_events WHERE task_id=? AND kind='deprecated_review_required_prefix'",
-        (source,),
+    assert kb.get_task(board, source).status == "review"
+    reviewer = board.execute(
+        "SELECT id FROM tasks WHERE idempotency_key=?", (f"auto-review-required:{source}",)
     ).fetchone()
-    assert event is not None
+    assert reviewer is not None
+
+    with kb.write_txn(board):
+        board.execute(
+            "UPDATE tasks SET status='ready', gate_type=NULL, gate_payload=NULL WHERE id=?",
+            (source,),
+        )
+    assert kb.claim_task(board, source, claimer="coder")
+    assert kb.block_task(board, source, reason="review-required: inspect", kind="needs_input")
+    assert kb.get_task(board, source).status == "review"
+    assert board.execute(
+        "SELECT COUNT(*) FROM tasks WHERE idempotency_key=?", (f"auto-review-required:{source}",)
+    ).fetchone()[0] == 1
 
 
 def test_legacy_prefix_does_not_auto_create_for_non_peer_gate(board):
