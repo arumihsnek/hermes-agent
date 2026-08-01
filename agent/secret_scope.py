@@ -211,10 +211,8 @@ def load_env_file(env_path: Path) -> Dict[str, str]:
     return secrets
 
 
-def _managed_profile_name(home: Path, explicit_name: str | None) -> str | None:
-    """Resolve the launcher-authorized profile identity for ``home``."""
-    if explicit_name:
-        return explicit_name
+def _managed_profile_name(home: Path) -> str | None:
+    """Resolve the launcher-authorized profile identity from active home."""
     try:
         from hermes_constants import get_hermes_home
 
@@ -257,7 +255,7 @@ def _managed_provider_secret_names() -> frozenset[str]:
 
 
 def build_profile_secret_scope(
-    hermes_home: Path, *, profile_name: str | None = None
+    hermes_home: Path,
 ) -> Dict[str, str]:
     """Build a profile's secret mapping from supported secret sources.
 
@@ -299,7 +297,7 @@ def build_profile_secret_scope(
     except Exception:
         managed_secrets = {}
 
-    managed_name = _managed_profile_name(home, profile_name)
+    managed_name = _managed_profile_name(home)
     managed_names = _managed_provider_secret_names()
     if not _managed_profile_is_authorized(managed_name):
         managed_secrets = {}
