@@ -1437,6 +1437,44 @@ def _handle_link(args: dict, **kw) -> str:
         return tool_error(f"kanban_link: {e}")
 
 
+def _handle_reconcile(args: dict, **kw) -> str:
+    """Resolve a task in unacknowledged_successful_exit to done or blocked."""
+    delegated_err = _reject_delegated_child_mutation("kanban_reconcile")
+    if delegated_err:
+        return delegated_err
+    task_id = args.get("task_id")
+    resolution = args.get("resolution")
+    summary = args.get("summary")
+    if not task_id:
+        return tool_error("task_id is required")
+    if resolution not in ("completed", "needs_input"):
+        return tool_error("resolution must be 'completed' or 'needs_input'")
+    board = args.get("board")
+    try:
+        kb, conn = _connect(board=board)
+        try:
+            ok = kb.reconcile_unacknowledged_exit(
+                conn, task_id,
+                resolution=resolution,
+                summary=summary,
+            )
+            if not ok:
+                return tool_error(
+                    f"task {task_id} is not in unacknowledged_successful_exit"
+                )
+            return _ok(
+                task_id=task_id,
+                resolution=resolution,
+                summary=summary,
+                ok=True,
+            )
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.exception("kanban_reconcile failed")
+        return tool_error(f"kanban_reconcile: {e}")
+
+
 # ---------------------------------------------------------------------------
 # Schemas
 # ---------------------------------------------------------------------------
@@ -2042,6 +2080,40 @@ KANBAN_LINK_SCHEMA = {
     },
 }
 
+KANBAN_RECONCILE_SCHEMA = {
+    "name": "kanban_reconcile",
+    "description": (
+        "Resolve a task in the unacknowledged_successful_exit terminal state "
+        "to 'done' (resolution='completed') or 'blocked' "
+        "(resolution='needs_input'). Call this after reviewing the artifacts "
+        "of a worker that exited cleanly without calling kanban_complete."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "task_id": {
+                "type": "string",
+                "description": "Task id in unacknowledged_successful_exit state.",
+            },
+            "resolution": {
+                "type": "string",
+                "enum": ["completed", "needs_input"],
+                "description": (
+                    "'completed' → task transitions to 'done'. "
+                    "'needs_input' → task transitions to 'blocked' with "
+                    "block_kind='needs_input' for human follow-up."
+                ),
+            },
+            "summary": {
+                "type": "string",
+                "description": "Optional summary or error text for the resolution.",
+            },
+            "board": _board_schema_prop(),
+        },
+        "required": ["task_id", "resolution"],
+    },
+}
+
 
 # ---------------------------------------------------------------------------
 # Registration
@@ -2153,4 +2225,13 @@ registry.register(
     handler=_handle_link,
     check_fn=_check_kanban_mode,
     emoji="🔗",
+)
+
+registry.register(
+    name="kanban_reconcile",
+    toolset="kanban",
+    schema=KANBAN_RECONCILE_SCHEMA,
+    handler=_handle_reconcile,
+    check_fn=_check_kanban_mode,
+    emoji="◷",
 )

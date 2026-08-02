@@ -4463,60 +4463,71 @@ def _drive_nonzero_crash(conn, tid, fake_pid):
 
 
 def test_detect_crashed_workers_protocol_violation_first_occurrence_retries(kanban_home):
-    """A first clean-exit protocol violation gets a retry, not a block.
+    """A first clean-exit protocol violation parks in unacknowledged_successful_exit.
 
-    A worker that exited rc=0 while its task was still ``running`` skipped
-    the terminal kanban call (model answered conversationally, transient tool
-    wedge). Empirically these overwhelmingly complete on respawn, so the
-    first violation must leave the task ``ready`` with corrective guidance
-    stamped in ``last_failure_error`` — not trip the breaker like the pre-fix
-    behavior did. The violation is accounted against its own violation-only
-    streak, so it must NOT tick the unified ``consecutive_failures`` counter.
+    With the feature flag enabled (default), a worker that exited rc=0 while its
+    task was still ``running`` transitions to the terminal state
+    ``unacknowledged_successful_exit`` for human reconciliation instead of
+    releasing back to ``ready`` for a retry. Artifacts are preserved and the
+    run outcome records ``unacknowledged_successful_exit``.
     """
     conn = kb.connect()
     try:
         tid = kb.create_task(conn, title="quiet", assignee="worker")
         result_crashed = _drive_protocol_violation(conn, tid, 999998)
-        assert tid in result_crashed, "should be detected as crashed"
+        assert tid not in result_crashed, (
+            "should NOT land in crashed list (it goes to unacknowledged)"
+        )
 
         task = kb.get_task(conn, tid)
-        assert task.status == "ready", (
-            f"first protocol violation should retry, got status={task.status}"
+        assert task.status == "unacknowledged_successful_exit", (
+            f"clean exit with feature ON should go to unacknowledged_successful_exit, "
+            f"got status={task.status}"
         )
         assert task.consecutive_failures == 0, (
-            "a below-budget violation must not consume the unified failure "
+            "unacknowledged exit must not consume the unified failure "
             f"budget, got consecutive_failures={task.consecutive_failures}"
-        )
-        assert "kanban_complete" in (task.last_failure_error or ""), (
-            f"expected protocol-violation message, got {task.last_failure_error!r}"
         )
 
         events = kb.list_events(conn, tid)
         kinds = [e.kind for e in events]
-        assert "protocol_violation" in kinds, (
-            f"expected 'protocol_violation' event, got {kinds}"
+        assert "unacknowledged_exit" in kinds, (
+            f"expected 'unacknowledged_exit' event, got {kinds}"
         )
-        # The ``crashed`` event would be misleading here — the worker
-        # didn't crash, it returned 0.
+        # No crash/failure events on a clean exit
         assert "crashed" not in kinds, (
             f"should NOT emit 'crashed' event on clean exit, got {kinds}"
         )
         assert "gave_up" not in kinds, (
-            f"breaker must not trip on the first violation, got {kinds}"
+            f"breaker must not trip on clean exit, got {kinds}"
+        )
+
+        # Verify reconciliation works
+        assert kb.reconcile_unacknowledged_exit(
+            conn, tid, resolution="completed",
+            summary="Verified work was done, marking complete",
+        ), "reconciliation should succeed"
+        task = kb.get_task(conn, tid)
+        assert task.status == "done", (
+            f"reconciled unacknowledged exit should go to done, "
+            f"got status={task.status}"
         )
     finally:
         conn.close()
 
 
-def test_detect_crashed_workers_protocol_violation_streak_trips_at_limit(kanban_home):
+def test_detect_crashed_workers_protocol_violation_streak_trips_at_limit(kanban_home, monkeypatch):
     """The violation streak trips the terminal path exactly at the bound.
 
-    Genuine repeat offenders (a worker whose CLI keeps returning 0 without a
-    terminal transition) must still surface to a human: the
-    ``_PROTOCOL_VIOLATION_FAILURE_LIMIT``-th consecutive violation blocks the
-    task with a ``gave_up`` event carrying the streak accounting.
+    (Legacy feature-flag-OFF mode.) Genuine repeat offenders — a worker
+    whose CLI keeps returning 0 without a terminal transition — must still
+    surface to a human. The ``_PROTOCOL_VIOLATION_FAILURE_LIMIT``-th
+    consecutive violation blocks the task with a ``gave_up`` event carrying
+    the streak accounting.
     """
+    monkeypatch.setenv("HERMES_KANBAN_UNACKNOWLEDGED_EXIT", "0")
     import hermes_cli.kanban_db as _kb
+    _kb._UNACKNOWLEDGED_EXIT_ENABLED = None  # reset cached flag
     conn = kb.connect()
     try:
         tid = kb.create_task(conn, title="quiet", assignee="worker")

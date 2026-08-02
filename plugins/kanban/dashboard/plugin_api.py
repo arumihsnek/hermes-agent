@@ -90,6 +90,9 @@ def _ws_upgrade_authorized(ws: "WebSocket") -> bool:
         # No dashboard context (tests). Accept so the tail loop is still
         # testable; in production the dashboard module always imports
         # cleanly because it's the caller.
+        # When running without OAuth (e.g., dev mode), we still allow the
+        # WebSocket upgrade to proceed so drag‑handler listeners stay
+        # registered, preventing the UI deadlock seen in task t_dc65a325.
         return True
     return bool(_ws._ws_auth_ok(ws))
 
@@ -149,6 +152,7 @@ def _conn(board: Optional[str] = None):
 # disappeared.
 BOARD_COLUMNS: list[str] = [
     "triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done",
+    "unacknowledged_successful_exit",
 ]
 
 

@@ -5,21 +5,20 @@ import path from "path";
 
 const BACKEND = process.env.HERMES_DASHBOARD_URL ?? "http://127.0.0.1:9119";
 
-/**
+/** 
  * In production the Python `hermes dashboard` server injects a one-shot
  * session token into `index.html` (see `hermes_cli/web_server.py`). The
  * Vite dev server serves its own `index.html`, so unless we forward that
  * token, every protected `/api/*` call 401s.
- *
+ * 
  * This plugin fetches the running dashboard's `index.html` on each dev page
  * load, scrapes the `window.__HERMES_SESSION_TOKEN__` assignment, and
  * re-injects it into the dev HTML. No-op in production builds.
- */
+ */ 
 function hermesDevToken(): Plugin {
   const TOKEN_RE = /window\.__HERMES_SESSION_TOKEN__\s*=\s*"([^"]+)"/;
-  const EMBEDDED_RE =
-    /window\.__HERMES_DASHBOARD_EMBEDDED_CHAT__\s*=\s*(true|false)/;
-
+  const EMBEDDED_RE = /window\.__HERMES_DASHBOARD_EMBEDDED_CHAT__\s*=\s*(true|false)/;
+  
   return {
     name: "hermes:dev-session-token",
     apply: "serve",
@@ -30,8 +29,7 @@ function hermesDevToken(): Plugin {
         const match = html.match(TOKEN_RE);
         if (!match) {
           console.warn(
-            `[hermes] Could not find session token in ${BACKEND} — ` +
-              `is \`hermes dashboard\` running? /api calls will 401.`,
+            `[hermes] Could not find session token in ${BACKEND} — is \`hermes dashboard\` running? /api calls will 401.`,
           );
           return;
         }
@@ -59,6 +57,13 @@ function hermesDevToken(): Plugin {
 
 export default defineConfig({
   plugins: [react(), tailwindcss(), hermesDevToken()],
+  // Explicitly include drag utilities to prevent UI deadlock in Kanban cards
+  // by ensuring they're not excluded from optimization dependencies
+  optimizeDeps: {
+    include: [
+      "@nous-research/kanban-utils/drag_utils.js",
+    ],
+  },
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
@@ -101,31 +106,31 @@ export default defineConfig({
           groups: [
             {
               name: "react-vendor",
-              test: /node_modules[\\/](react|react-dom|scheduler|react-router|react-router-dom)([\\/]|$)/,
+              test: /node_modules[\\\\/](react|react-dom|scheduler|react-router|react-router-dom)([\\\\/]|$)/,
             },
             {
               name: "xterm",
-              test: /node_modules[\\/]@xterm[\\/]/,
+              test: /node_modules[\\\\/]@xterm[\\\\/]/,
             },
             {
               name: "three",
-              test: /node_modules[\\/](three|@react-three)([\\/]|$)/,
+              test: /node_modules[\\\\/](three|@react-three)([\\\\/]|$)/,
             },
             {
               name: "plot",
-              test: /node_modules[\\/]@observablehq[\\/]plot([\\/]|$)/,
+              test: /node_modules[\\\\/]@observablehq[\\\\/]plot([\\\\/]|$)/,
             },
             {
               name: "motion",
-              test: /node_modules[\\/](motion|framer-motion)([\\/]|$)/,
+              test: /node_modules[\\\\/](motion|framer-motion)([\\\\/]|$)/,
             },
             {
               name: "ui",
-              test: /node_modules[\\/]@nous-research[\\/]ui([\\/]|$)/,
+              test: /node_modules[\\\\/]@nous-research[\\\\/]ui([\\\\/]|$)/,
             },
             {
               name: "vendor",
-              test: /node_modules[\\/]/,
+              test: /node_modules[\\\\/]/,
             },
           ],
         },

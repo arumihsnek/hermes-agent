@@ -41,6 +41,7 @@ _STATUS_ICONS = {
     "blocked":  "⊘",
     "done":     "✓",
     "archived": "—",
+    "unacknowledged_successful_exit": "◷",
 }
 
 
@@ -951,6 +952,26 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_repair.add_argument("--json", action="store_true",
                           help="Emit the repair report as JSON")
 
+    # --- reconcile ---
+    p_reconcile = sub.add_parser(
+        "reconcile",
+        help="Resolve a task in unacknowledged_successful_exit to done or blocked",
+        description=(
+            "Resolve a task in the unacknowledged_successful_exit terminal state to "
+            "a concrete state after human review. --resolution completed transitions "
+            "the task to done with an optional summary; --resolution needs_input "
+            "transitions to blocked (block_kind=needs_input) for human follow-up."
+        ),
+    )
+    p_reconcile.add_argument("task_id", help="Task id in unacknowledged_successful_exit")
+    p_reconcile.add_argument("--resolution", required=True,
+                             choices=["completed", "needs_input"],
+                             help="'completed' → done, 'needs_input' → blocked")
+    p_reconcile.add_argument("--summary", default=None,
+                             help="Optional summary or error text")
+    p_reconcile.add_argument("--json", action="store_true",
+                             help="Emit the result as JSON")
+
     kanban_parser.set_defaults(_kanban_parser=kanban_parser)
     return kanban_parser
 
@@ -1085,6 +1106,7 @@ def kanban_command(args: argparse.Namespace) -> int:
             "specify":  _cmd_specify,
             "decompose":  _cmd_decompose,
             "gc":       _cmd_gc,
+            "reconcile": _cmd_reconcile,
         }
         handler = handlers.get(action)
         if not handler:
@@ -1143,6 +1165,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "specify",
     "decompose",
     "gc",
+    "reconcile",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -2738,8 +2761,12 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         print(json.dumps(stats, indent=2, ensure_ascii=False))
         return 0
     print("By status:")
-    for k in ("triage", "todo", "scheduled", "ready", "running", "blocked", "done"):
-        print(f"  {k:8s}  {stats['by_status'].get(k, 0)}")
+    for k in sorted(stats["by_status"].keys()):
+        print(f"  {k:35s}  {stats['by_status'][k]}")
+    # Print a divider line for non-empty boards
+    if stats["by_status"]:
+        print(f"  {'─' * 35}  ───")
+        print(f"  {'Total':35s}  {sum(stats['by_status'].values())}")
     if stats["by_assignee"]:
         print("\nBy assignee:")
         for who, counts in sorted(stats["by_assignee"].items()):
@@ -3058,6 +3085,39 @@ def _cmd_gc(args: argparse.Namespace) -> int:
     )
     print(f"GC complete: {removed_ws} workspace(s), "
           f"{removed_events} event row(s), {removed_logs} log file(s) removed")
+    return 0
+
+
+def _cmd_reconcile(args: argparse.Namespace) -> int:
+    """Resolve a task in unacknowledged_successful_exit to a concrete state.
+
+    Calls ``kb.reconcile_unacknowledged_exit()``, which transitions the
+    task to ``done`` (resolution='completed') or ``blocked``
+    (resolution='needs_input') and appends a ``reconciled_unacknowledged``
+    event.
+    """
+    task_id = args.task_id
+    resolution = args.resolution
+    summary = args.summary
+    with kb.connect_closing() as conn:
+        ok = kb.reconcile_unacknowledged_exit(
+            conn, task_id,
+            resolution=resolution,
+            summary=summary,
+        )
+    if not ok:
+        print(
+            f"cannot reconcile {task_id}: task must be in "
+            f"unacknowledged_successful_exit state",
+            file=sys.stderr,
+        )
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps({"task_id": task_id, "resolution": resolution, "ok": True}))
+        return 0
+    print(f"Reconciled {task_id} → {resolution}")
+    if summary:
+        print(f"  summary: {summary}")
     return 0
 
 

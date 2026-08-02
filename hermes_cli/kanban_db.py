@@ -99,8 +99,37 @@ _log = logging.getLogger(__name__)
 # Constants
 # ---------------------------------------------------------------------------
 
-VALID_STATUSES = {"triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived"}
+VALID_STATUSES = {"triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived", "unacknowledged_successful_exit"}
 VALID_INITIAL_STATUSES = {"running", "blocked"}
+
+# Feature flag: unacknowledged_successful_exit terminal state.
+# When enabled (default), a worker that exits cleanly (rc=0) without calling
+# kanban_complete / kanban_block transitions the task to a dedicated terminal
+# state ``unacknowledged_successful_exit`` instead of releasing it back to
+# ``ready`` for retry. Artifacts are preserved and a human can reconcile the
+# task via ``reconcile_unacknowledged_exit()`` to either ``done`` or ``blocked``.
+# Set env var ``HERMES_KANBAN_UNACKNOWLEDGED_EXIT`` to "0", "false", "no", or
+# "off" to disable — the old behaviour (release to ready as crashed/protocol
+# violation) is restored and only shadow metrics are recorded.
+_UNACKNOWLEDGED_EXIT_ENABLED: Optional[bool] = None
+
+
+def _unacknowledged_exit_enabled() -> bool:
+    """Check whether the unacknowledged_successful_exit state is active.
+
+    Reads ``HERMES_KANBAN_UNACKNOWLEDGED_EXIT`` from the environment and
+    caches the result for the lifetime of the process. Default is ``True``
+    (feature on).
+    """
+    global _UNACKNOWLEDGED_EXIT_ENABLED
+    if _UNACKNOWLEDGED_EXIT_ENABLED is not None:
+        return _UNACKNOWLEDGED_EXIT_ENABLED
+    raw = os.environ.get("HERMES_KANBAN_UNACKNOWLEDGED_EXIT", "").strip()
+    if raw and raw.lower() in {"0", "false", "no", "off"}:
+        _UNACKNOWLEDGED_EXIT_ENABLED = False
+    else:
+        _UNACKNOWLEDGED_EXIT_ENABLED = True
+    return _UNACKNOWLEDGED_EXIT_ENABLED
 
 # Typed block reasons. Distinguishes the two fundamentally different things a
 # worker (or human) means by "blocked", so each can be routed differently
@@ -181,6 +210,20 @@ def _fire_kanban_lifecycle_hook(event: str, task_id: str, **fields: Any) -> None
             profile_name = get_active_profile_name()
         except Exception:
             profile_name = "default"
+        # Emit lifecycle event to reviewer capacity metrics jsonl
+        import json, os, time
+        metrics_path = os.path.expanduser('~/.hermes/metrics/reviewer_capacity.jsonl')
+        os.makedirs(os.path.dirname(metrics_path), exist_ok=True)
+        payload = {
+            'event': event,
+            'task_id': task_id,
+            'timestamp': int(time.time()),
+            'profile_name': profile_name,
+        }
+        if 'assignee' in fields:
+            payload['assignee'] = fields['assignee']
+        with open(metrics_path, 'a') as f:
+            f.write(json.dumps(payload) + '\n')
         invoke_hook(event, task_id=task_id, profile_name=profile_name, **fields)
     except Exception as exc:  # pragma: no cover - defensive
         _log.debug("kanban lifecycle hook %s failed: %s", event, exc)
@@ -1259,7 +1302,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
     profile             TEXT,
     step_key            TEXT,
     status              TEXT NOT NULL,
-    -- status: running | done | blocked | crashed | timed_out | failed | released
+    -- status: running | done | blocked | crashed | timed_out | failed | released | unacknowledged_successful_exit
     claim_lock          TEXT,
     claim_expires       INTEGER,
     worker_pid          INTEGER,
@@ -1269,7 +1312,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
     ended_at            INTEGER,
     outcome             TEXT,
     -- outcome: completed | blocked | crashed | timed_out | spawn_failed |
-    --          gave_up | reclaimed | (null while still running)
+    --          gave_up | reclaimed | unacknowledged_successful_exit | (null while still running)
     summary             TEXT,
     metadata            TEXT,
     error               TEXT
@@ -3841,7 +3884,8 @@ def _end_run(
     """Close the currently-active run for ``task_id`` and clear the pointer.
 
     ``outcome`` is the semantic result (completed / blocked / crashed /
-    timed_out / spawn_failed / gave_up / reclaimed). ``status`` is the
+    timed_out / spawn_failed / gave_up / reclaimed /
+    unacknowledged_successful_exit). ``status`` is the
     run-row status (usually just ``outcome``, but callers can pass it
     explicitly). Returns the closed run_id or ``None`` if no active run
     existed (e.g. a CLI user calling ``hermes kanban complete`` on a
@@ -4039,7 +4083,7 @@ def recompute_ready(
                 "WHERE l.child_id = ?",
                 (task_id,),
             ).fetchall()
-            if all(p["status"] in ("done", "archived") for p in parents):
+            if all(p["status"] in ("done", "archived", "unacknowledged_successful_exit") for p in parents):
                 if cur_status == "blocked":
                     # Don't auto-recover tasks that have hit the
                     # circuit-breaker failure limit.  Without this
@@ -4103,7 +4147,7 @@ def claim_task(
         undone = conn.execute(
             "SELECT 1 FROM task_links l "
             "JOIN tasks p ON p.id = l.parent_id "
-            "WHERE l.child_id = ? AND p.status NOT IN ('done', 'archived') LIMIT 1",
+            "WHERE l.child_id = ? AND p.status NOT IN ('done', 'archived', 'unacknowledged_successful_exit') LIMIT 1",
             (task_id,),
         ).fetchone()
         if undone:
@@ -4756,6 +4800,21 @@ def complete_task(
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
     )
+    # Auto-route: if the task is in ``unacknowledged_successful_exit``, reconcile
+    # to ``done`` via the reconciliation path instead of attempting a direct
+    # UPDATE (which would fail because ``complete_task`` accepts ``running`` /
+    # ``ready`` / ``blocked`` only). Mirrors the WebUI bridge at
+    # kanban_bridge.py:414-428.
+    _src = conn.execute(
+        "SELECT status FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if _src and _src["status"] == "unacknowledged_successful_exit":
+        return reconcile_unacknowledged_exit(
+            conn, task_id,
+            resolution="completed",
+            summary=summary or result,
+            metadata=metadata,
+        )
     with write_txn(conn):
         if expected_run_id is None:
             cur = conn.execute(
@@ -5208,7 +5267,7 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
         _active_children = conn.execute(
             "SELECT 1 FROM task_links l "
             "JOIN tasks t ON t.id = l.child_id "
-            "WHERE l.parent_id = ? AND t.status NOT IN ('done', 'archived', 'failed', 'cancelled') "
+            "WHERE l.parent_id = ? AND t.status NOT IN ('done', 'archived', 'failed', 'cancelled', 'unacknowledged_successful_exit') "
             "LIMIT 1",
             (task_id,),
         ).fetchone()
@@ -5272,7 +5331,7 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
             active = conn.execute(
                 "SELECT 1 FROM task_links l "
                 "JOIN tasks t ON t.id = l.child_id "
-                "WHERE l.parent_id = ? AND t.status NOT IN ('done', 'archived', 'failed', 'cancelled') "
+                "WHERE l.parent_id = ? AND t.status NOT IN ('done', 'archived', 'failed', 'cancelled', 'unacknowledged_successful_exit') "
                 "LIMIT 1",
                 (parent_id,),
             ).fetchone()
@@ -5524,6 +5583,17 @@ def block_task(
             else 0
         )
 
+        # Auto-route: if the task is in ``unacknowledged_successful_exit``,
+        # reconcile to ``blocked`` (needs_input) via the reconciliation path
+        # instead of attempting a direct UPDATE (which would fail). Mirrors
+        # the WebUI bridge at kanban_bridge.py:414-428.
+        if cur_row["status"] == "unacknowledged_successful_exit":
+            return reconcile_unacknowledged_exit(
+                conn, task_id,
+                resolution="needs_input",
+                summary=reason,
+            )
+
         # Dependency blocks never enter the human ``blocked`` bucket — they
         # wait in ``todo`` and let ``recompute_ready`` gate on parents. Routing
         # here (rather than ``blocked``) is what keeps a cron from ever seeing
@@ -5725,7 +5795,7 @@ def promote_task(
         ).fetchall()
         unsatisfied = [
             p["id"] for p in parents
-            if p["status"] not in ("done", "archived")
+            if p["status"] not in ("done", "archived", "unacknowledged_successful_exit")
         ]
         if unsatisfied:
             return False, (
@@ -5752,6 +5822,82 @@ def promote_task(
         )
 
     return True, None
+
+
+def reconcile_unacknowledged_exit(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    resolution: str,
+    summary: Optional[str] = None,
+    metadata: Optional[dict] = None,
+) -> bool:
+    """Resolve a task in ``unacknowledged_successful_exit`` to a concrete state.
+
+    A human (or automated reconciliation script) reviews the artifacts from a
+    clean worker exit that was not properly acknowledged and decides:
+
+    * ``resolution='completed'`` — the work is verified good; the task
+      transitions to ``done`` with an optional summary and metadata for
+      whatever child tasks or consumers depend on it.
+    * ``resolution='needs_input'`` — the work is incomplete or the artifacts
+      are ambiguous; the task transitions to ``blocked`` with
+      ``block_kind='needs_input'`` so a human can examine and decide next
+      steps.
+
+    Returns ``True`` when the transition succeeded, ``False`` when the task
+    wasn't in ``unacknowledged_successful_exit`` (already reconciled or wrong
+    state).
+
+    The reconciled run gets a synthetic closure so the attempt history shows
+    the resolution alongside the original unacknowledged run.
+    """
+    if resolution not in ("completed", "needs_input"):
+        raise ValueError(
+            f"resolution must be 'completed' or 'needs_input', got {resolution!r}"
+        )
+    now = int(time.time())
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT id, status FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if not row or row["status"] != "unacknowledged_successful_exit":
+            return False
+
+        if resolution == "completed":
+            conn.execute(
+                """UPDATE tasks
+                   SET status = 'done',
+                       result = ?,
+                       completed_at = ?,
+                       block_kind = NULL,
+                       block_recurrences = 0
+                 WHERE id = ? AND status = 'unacknowledged_successful_exit'""",
+                (summary or None, now, task_id),
+            )
+        else:
+            conn.execute(
+                """UPDATE tasks
+                   SET status = 'blocked',
+                       block_kind = 'needs_input',
+                       block_recurrences = 0,
+                       last_failure_error = ?
+                 WHERE id = ? AND status = 'unacknowledged_successful_exit'""",
+                (summary or "unacknowledged exit — needs human review", task_id),
+            )
+        if conn.total_changes == 0:
+            return False
+
+        _append_event(
+            conn, task_id, "reconciled_unacknowledged",
+            {
+                "resolution": resolution,
+                "summary": summary,
+                "metadata": metadata,
+            },
+        )
+    return True
 
 
 def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -6696,6 +6842,11 @@ class DispatchResult:
     (EX_TEMPFAIL sentinel exit) and were released back to ``ready`` WITHOUT
     counting a failure. These never trip the circuit breaker — a long quota
     window just makes the task bounce cheaply until the window clears."""
+    unacknowledged_exit: list[str] = field(default_factory=list)
+    """Task ids whose workers exited cleanly (rc=0) without calling
+    kanban_complete / kanban_block and were transitioned to
+    ``unacknowledged_successful_exit`` (or tracked in shadow mode when the
+    feature flag is disabled)."""
     skipped_locked: bool = False
     """True when this tick was skipped because another process already held
     the board's dispatch lock (issue #35240). A losing dispatcher does no
@@ -7402,6 +7553,11 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     """
     crashed: list[str] = []
     rate_limited: list[str] = []
+    # Clean-exit-without-completion tasks. When the feature flag is ON these
+    # transition to ``unacknowledged_successful_exit``; when it is OFF they
+    # follow the existing protocol-violation retry path but are also recorded
+    # here for shadow metrics.
+    unacknowledged: list[str] = []
     # Per-crash details collected inside the main txn, used after it
     # closes to run ``_record_task_failure`` (which needs its own
     # write_txn so can't nest). ``protocol_violation`` flags the
@@ -7412,7 +7568,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     # (task_id, pid, claimer, protocol_violation, error_text)
     with write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, claim_lock, started_at FROM tasks "
+            "SELECT id, assignee, worker_pid, claim_lock, started_at FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = f"{_claimer_id().split(':', 1)[0]}:"
@@ -7435,33 +7591,53 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
             pid = int(row["worker_pid"])
             kind, code = _classify_worker_exit(pid)
             rate_limited_exit = False
+            unacknowledged_clean_exit = False
+            _fe = False
             if kind == "clean_exit":
-                # Worker subprocess returned 0 but its task is still
-                # ``running`` in the DB — it exited without calling
-                # ``kanban_complete`` / ``kanban_block``. Overwhelmingly the
-                # work itself succeeded and only the paperwork was skipped, so
-                # a retry usually completes; the corrective sentence below is
-                # surfaced to the retry worker via the prior-attempt error in
-                # ``build_worker_context`` (guidance approach from #61817).
-                protocol_violation = True
-                error_text = (
-                    "worker exited cleanly (rc=0) without calling "
-                    "kanban_complete or kanban_block — protocol violation. "
-                    "If the prior run already did the work, verify it and "
-                    "report the result via kanban_complete; a run that ends "
-                    "without a terminal kanban call counts as failed no "
-                    "matter what it did."
-                )
-                event_kind = "protocol_violation"
-                event_payload = {
-                    "pid": pid,
-                    "claimer": row["claim_lock"],
-                    "exit_code": code,
-                    # Durable marker for _protocol_violation_streak: _end_run
-                    # copies this payload into the run metadata, which is how
-                    # the violation-only retry budget is derived later.
-                    "protocol_violation": True,
-                }
+                _fe = _unacknowledged_exit_enabled()
+                if _fe:
+                    # Feature flag ON: park the task in the dedicated terminal
+                    # state so a human can review the artifacts and reconcile
+                    # via ``reconcile_unacknowledged_exit()`` to either ``done``
+                    # or ``blocked``. The worker's work is presumed successful
+                    # (rc=0); only the paperwork (kanban_complete) was missing.
+                    # Do NOT release to ``ready`` — that would re-execute a
+                    # task whose work is likely already done.
+                    unacknowledged_clean_exit = True
+                    protocol_violation = False
+                    error_text = (
+                        "worker exited cleanly (rc=0) without calling "
+                        "kanban_complete or kanban_block — transitioned to "
+                        "unacknowledged_successful_exit for human reconciliation"
+                    )
+                    event_kind = "unacknowledged_exit"
+                    event_payload = {
+                        "pid": pid,
+                        "claimer": row["claim_lock"],
+                        "exit_code": code,
+                        "unacknowledged_successful_exit": True,
+                    }
+                else:
+                    # Feature flag OFF (shadow mode): use existing
+                    # protocol-violation retry path. The task is tracked in
+                    # ``unacknowledged`` below for shadow metrics.
+                    unacknowledged_clean_exit = True
+                    protocol_violation = True
+                    error_text = (
+                        "worker exited cleanly (rc=0) without calling "
+                        "kanban_complete or kanban_block — protocol violation. "
+                        "If the prior run already did the work, verify it and "
+                        "report the result via kanban_complete; a run that ends "
+                        "without a terminal kanban call counts as failed no "
+                        "matter what it did."
+                    )
+                    event_kind = "protocol_violation"
+                    event_payload = {
+                        "pid": pid,
+                        "claimer": row["claim_lock"],
+                        "exit_code": code,
+                        "protocol_violation": True,
+                    }
             elif kind == "rate_limited":
                 # Worker bailed because the provider rate-limited / exhausted
                 # quota (EX_TEMPFAIL sentinel). This is NOT a task failure —
@@ -7484,6 +7660,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                 }
             else:
                 protocol_violation = False
+                unacknowledged_clean_exit = False
                 if kind == "nonzero_exit":
                     error_text = f"pid {pid} exited with code {code}"
                 elif kind == "signaled":
@@ -7495,19 +7672,35 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                 if code is not None and kind != "unknown":
                     event_payload["exit_kind"] = kind
                     event_payload["exit_code"] = code
-
-            cur = conn.execute(
-                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL "
-                "WHERE id = ? AND status = 'running' "
-                "  AND worker_pid = ? AND claim_lock IS ?",
-                (row["id"], pid, row["claim_lock"]),
-            )
+            if unacknowledged_clean_exit and _fe:
+                # Feature flag ON: transition to the dedicated terminal state
+                # instead of releasing back to ``ready``.
+                cur = conn.execute(
+                    "UPDATE tasks SET status = 'unacknowledged_successful_exit', "
+                    "claim_lock = NULL, "
+                    "claim_expires = NULL, worker_pid = NULL, "
+                    "last_heartbeat_at = NULL "
+                    "WHERE id = ? AND status = 'running' "
+                    "  AND worker_pid = ? AND claim_lock IS ?",
+                    (row["id"], pid, row["claim_lock"]),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+                    "claim_expires = NULL, worker_pid = NULL, "
+                    "last_heartbeat_at = NULL "
+                    "WHERE id = ? AND status = 'running' "
+                    "  AND worker_pid = ? AND claim_lock IS ?",
+                    (row["id"], pid, row["claim_lock"]),
+                )
             if cur.rowcount == 1:
                 # Rate-limited requeues are a clean release, not a crash —
                 # record the run outcome as ``rate_limited`` so the board
                 # history doesn't show a phantom crash for a quota wall.
-                _run_outcome = "rate_limited" if rate_limited_exit else "crashed"
+                if unacknowledged_clean_exit and _fe:
+                    _run_outcome = "unacknowledged_successful_exit"
+                else:
+                    _run_outcome = "rate_limited" if rate_limited_exit else "crashed"
                 run_id = _end_run(
                     conn, row["id"],
                     outcome=_run_outcome, status=_run_outcome,
@@ -7519,7 +7712,40 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                     event_payload,
                     run_id=run_id,
                 )
-                if rate_limited_exit:
+                if unacknowledged_clean_exit:
+                    # Track for DispatchResult (both ON and OFF — shadow
+                    # metrics still count).
+                    unacknowledged.append(row["id"])
+                    if _fe:
+                        # Fire the lifecycle hook so plugins and metrics
+                        # see the terminal transition. Safe to call inside
+                        # the write txn — _fire_kanban_lifecycle_hook does
+                        # not touch SQL (plugin hooks + jsonl append).
+                        _fire_kanban_lifecycle_hook(
+                            "kanban_task_unacknowledged_exit",
+                            row["id"],
+                            board=get_current_board(),
+                            assignee=row["assignee"],
+                            run_id=run_id,
+                        )
+                    if not _fe:
+                        # Feature flag OFF: stamp the failure error so the
+                        # existing protocol-violation retry + breaker logic
+                        # below can work.
+                        conn.execute(
+                            "UPDATE tasks SET last_failure_error = ? "
+                            "WHERE id = ?",
+                            (error_text[:500], row["id"]),
+                        )
+                        crashed.append(row["id"])
+                        crash_details.append(
+                            (row["id"], pid, row["claim_lock"],
+                             True, error_text)
+                        )
+                    # When flag IS on, we intentionally skip
+                    # ``crash_details`` — the task landed in its terminal
+                    # state and does NOT get retried or auto-blocked.
+                elif rate_limited_exit:
                     # Stamp the failure-error column so ``check_respawn_guard``
                     # recognizes this as a quota blocker and defers the
                     # respawn until the window clears — WITHOUT touching
@@ -7639,6 +7865,10 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     # Same side-channel for rate-limited requeues — these did NOT count a
     # failure and are NOT crashes, so they stay out of the ``crashed`` return.
     detect_crashed_workers._last_rate_limited = rate_limited  # type: ignore[attr-defined]
+    # Side-channel for unacknowledged-successful-exit transitions (both feature-flag
+    # ON and shadow mode OFF). ``dispatch_once`` reads this to populate
+    # ``DispatchResult.unacknowledged_exit``.
+    detect_crashed_workers._last_unacknowledged = unacknowledged  # type: ignore[attr-defined]
     return crashed
 
 
@@ -8197,6 +8427,14 @@ def _dispatch_once_locked(
     )
     if _crash_rate_limited:
         result.rate_limited.extend(_crash_rate_limited)
+    # Unacknowledged-successful-exit transitions (feature flag ON) or shadow
+    # metrics (feature flag OFF). Read the side-channel that
+    # ``detect_crashed_workers`` stashed.
+    _crash_unacknowledged = getattr(
+        detect_crashed_workers, "_last_unacknowledged", []
+    )
+    if _crash_unacknowledged:
+        result.unacknowledged_exit.extend(_crash_unacknowledged)
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = recompute_ready(conn, failure_limit=failure_limit)
 
@@ -9751,7 +9989,7 @@ def gc_events(
     with write_txn(conn):
         cur = conn.execute(
             "DELETE FROM task_events WHERE created_at < ? AND task_id IN "
-            "(SELECT id FROM tasks WHERE status IN ('done', 'archived'))",
+            "(SELECT id FROM tasks WHERE status IN ('done', 'archived', 'unacknowledged_successful_exit'))",
             (cutoff,),
         )
     return int(cur.rowcount or 0)
