@@ -1,0 +1,166 @@
+{
+  "schema_version": "codex-senior-consult/v1",
+  "mission_id": "kanban-mission-state-r2.1",
+  "mode": "blocker-analysis",
+  "repository": {
+    "name": "hermes-agent",
+    "dirty": true,
+    "identity_fingerprint": "d519e04ddff8034bbd3dcc7b9b2c659e84deecf6eca8916e9e412ea6d3738334"
+  },
+  "snapshot": {
+    "repository_head": "25cbe04c7e17038744ca34119e01c6197a8eeaf0",
+    "working_tree_fingerprint": "6d3d76719af592d83cd61197ac6ec4fe38e68a62b1bd45aa7e2e236615edf83b",
+    "plan_fingerprint": "855b75d2e29ccfe0f24f242120edcb52274eb89099d2a2dcfeb6c648ddcf8ee3",
+    "checkpoint_fingerprint": "71c6138c3a7d77c2f2f9bfc8907a84b960937bcdf5e6f7ebcc55468958b01505"
+  },
+  "current_plan": {
+    "version": "r2.1",
+    "objective": "Close two P2 gaps from independent review of R2 durable mission-state backend",
+    "phases": [
+      "validation-gap-closure",
+      "fingerprint-canonicalization"
+    ]
+  },
+  "candidate_decision": {
+    "decision_type": "blocker_analysis",
+    "description": "Apply minimal corrective R2.1 to close P2-1 (validation gap) and P2-2 (fingerprint divergence)",
+    "options": [
+      "product-only validator with semantic checks",
+      "JSON Schema validator + semantic checks",
+      "embed R1 schema in package"
+    ],
+    "recommendation": "product-only validator with semantic checks"
+  },
+  "alternatives": [
+    {
+      "name": "Product-only validator with semantic checks",
+      "pros": "Zero external deps, easy to maintain, clear error messages",
+      "cons": "Manual maintenance when R1 schema evolves"
+    },
+    {
+      "name": "JSON Schema + semantic",
+      "pros": "Schema-driven, auto-validates structure",
+      "cons": "Adds jsonschema dep, harder to give semantic error messages"
+    },
+    {
+      "name": "Embed R1 schema in package",
+      "pros": "Single source of truth",
+      "cons": "Schema path dependency, packaging complexity"
+    }
+  ],
+  "constraints": [
+    "No runtime dependency on R1 worktree paths",
+    "No new package dependencies",
+    "TDD: 10 RED tests already written",
+    "Linear commits, no rewrite of R2 history"
+  ],
+  "escalation": {
+    "reason": "Material architectural decision on validation strategy and fingerprint normalization policy",
+    "escalated_to": "codex-senior-consult",
+    "local_deterministic_checks": [
+      "10 RED tests confirm current gaps",
+      "6 existing GREEN tests unaffected",
+      "R1 valid fixtures pass current validator",
+      "R1 invalid fixtures: some pass incorrectly"
+    ],
+    "material_impact": "Determines validation strictness and fingerprint replay semantics for all future mission-state transitions"
+  },
+  "observed_facts": [
+    "R2 _validate_state_shape() does not require next_safe_action for suspended statuses (blocked, human_gate, queue_exhausted)",
+    "R2 does not validate active_blocker.resume_condition",
+    "R2 does not validate active_human_gate required fields beyond status",
+    "R2 does not validate queue_exhausted.resume_condition",
+    "R2 does not bind final_review commit_sha to identity.head_sha",
+    "R2 does not enforce merge_required implies merge_gate",
+    "R2 computes request_fingerprint over next_state BEFORE normalizing generation",
+    "Two retries with same content but different next_state.generation produce 'conflict' instead of 'replayed'",
+    "R1 state_semantic_errors checks next_safe_action must match exact expected dict for human_gate"
+  ],
+  "risks_already_identified": [
+    "Consultation consumption without decision_id not checked",
+    "k9_reference_copies_tasks.json not caught by _validate_state_shape (schema-level check)"
+  ],
+  "code_excerpts": [
+    {
+      "file": "hermes_cli/kanban_mission_state.py",
+      "excerpt": "def _validate_state_shape(state: dict) -> list[str]:\n    \"\"\"Validate that *state* matches the R1 mission_state document shape.\n\n    Returns a list of error strings; empty means valid.\n    Enforces all R1 structural invariants including status-dependent\n    payload requirements and mutual exclusions.\n    \"\"\"\n    errors: list[str] = []\n    if state.get(\"document_type\") != DOCUMENT_TYPE_STATE:\n        errors.append(\"document_type must be 'mission_state'\")\n    if state.get(\"schema_version\") != SCHEMA_VERSION:\n        errors.append(f\"schema_version must be '{SCHEMA_VERSION}'\")\n    mission_id = state.get(\"mission_id\")\n    if not mission_id or not isinstance(mission_id, str):\n        errors.append(\"mission_id must be a non-empty string\")\n    status = state.get(\"status\")\n    if status not in VALID_STATUSES:\n        errors.append(f\"status must be one of {sorted(VALID_STATUSES)}\")\n    phase = state.get(\"phase\")\n    if phase not in VALID_PHASES:\n        errors.append(f\"phase must be one of {sorted(VALID_PHASES)}\")\n    generation = state.get(\"generation\")\n    if not isinstance(generation, int) or generation < 0:\n        errors.append(\"generation must be a non-negative integer\")\n\n    # Terminal status invariant\n    if status in TERMINAL_STATUSES:\n        if phase != \"terminal\":\n            errors.append(f\"terminal status '{status}' requires phase 'terminal'\")\n        if state.get(\"next_safe_action\") is not None:\n            errors.append(f\"terminal status '{status}' requires null next_safe_action\")\n\n    # completed requires final_review\n    if status == \"completed\":\n        completion = state.get(\"completion\")\n        if not isinstance(completion, dict):\n            errors.append(\"completed status requires completion object\")\n        elif completion.get(\"final_review\") is None:\n            errors.append(\"completed status requires non-null completion.final_review\")\n\n    # blocked: requires blocker, mutual exclusion\n    if status == \"blocked\":\n        if not isinstance(state.get(\"active_blocker\"), dict):\n            errors.append(\"blocked status requires active_blocker object\")\n        if state.get(\"active_human_gate\") is not None:\n            errors.append(\"blocked status requires null active_human_gate\")\n        if state.get(\"queue_exhausted\") is not None:\n            errors.append(\"blocked status requires null queue_exhausted\")\n        nsa = state.get(\"next_safe_action\")\n        if isinstance(nsa, dict) and nsa.get(\"executable\") is not False:\n            errors.append(\"blocked status requires non-executable next_safe_action\")\n\n    # human_gate: requires gate, mutual exclusion\n    if status == \"human_gate\":\n        hg = state.get(\"active_human_gate\")\n        if not isinstance(hg, dict):\n            errors.append(\"human_gate status requires active_human_gate object\")\n        else:\n            if hg.get(\"status\") != \"pending\":\n                errors.append(\"human_gate requires active_human_gate.status='pending'\")\n        if state.get(\"active_blocker\") is not No",
+      "note": "Current _validate_state_shape function — the P2-1 gap"
+    },
+    {
+      "file": "hermes_cli/kanban_mission_state.py",
+      "excerpt": "def compare_and_transition(\n    conn: sqlite3.Connection,\n    *,\n    mission_id: str,\n    expected_generation: int,\n    operation_id: str,\n    next_state: dict,\n) -> TransitionResult:\n    \"\"\"Atomically compare-and-transition a mission.\n\n    Implements optimistic concurrency control:\n\n    1. Check journal for idempotency (same operation_id + fingerprint → replay).\n    2. Verify the current generation matches *expected_generation*.\n    3. Validate the next_state document.\n    4. Within one IMMEDIATE transaction: update mission, write journal, increment\n       generation.\n\n    Outcomes (R1-aligned):\n    - ``applied``: generation advanced, new state persisted.\n    - ``replayed``: same operation_id + same fingerprint → replay.\n    - ``stale_generation``: expected_generation doesn't match current.\n    - ``conflict``: same operation_id + different fingerprint → rejected.\n    - ``invalid``: next_state fails validation, mission not found, or\n      unexpected error.\n    \"\"\"\n    errors = _validate_state_shape(next_state)\n    if errors:\n        return TransitionResult(\n            outcome=R1_OUTCOMES_INVALID,\n            mission_id=mission_id,\n            operation_id=operation_id,\n            request_fingerprint=\"\",\n            generation=0,\n            state_fingerprint=\"\",\n            error={\"code\": \"invalid\", \"message\": \"; \".join(errors)},\n        )\n\n    # Verify mission_id consistency\n    if next_state.get(\"mission_id\") != mission_id:\n        return TransitionResult(\n            outcome=R1_OUTCOMES_INVALID,\n            mission_id=mission_id,\n            operation_id=operation_id,\n            request_fingerprint=\"\",\n            generation=0,\n            state_fingerprint=\"\",\n            error={\n                \"code\": \"invalid\",\n                \"message\": f\"next_state mission_id '{next_state.get('mission_id')}' \"\n",
+      "note": "Fingerprint computation in compare_and_transition — the P2-2 gap"
+    },
+    {
+      "file": "R1 tests/test_kanban_mission_state_schema.py",
+      "excerpt": "def state_semantic_errors(state: dict[str, Any]) -> list[str]:\n    errors: list[str] = []\n    status = state[\"status\"]\n    phase = state[\"phase\"]\n    next_action = state[\"next_safe_action\"]\n    if status in {\"failed\", \"completed\"}:\n        if phase != \"terminal\":\n            errors.append(\"terminal status requires terminal phase\")\n        if next_action is not None:\n            errors.append(\"terminal status requires null next_safe_action\")\n    if status == \"blocked\":\n        if state[\"active_blocker\"] is None:\n            errors.append(\"blocked status requires active_blocker\")\n        if state[\"active_human_gate\"] is not None:\n            errors.append(\"blocked status cannot have active_human_gate\")\n        if state[\"queue_exhausted\"] is not None:\n            errors.append(\"blocked status cannot have queue_exhausted\")\n        if next_action is not None and next_action[\"executable\"]:\n            errors.append(\"blocked status cannot have executable action\")\n    if status == \"human_gate\":\n        gate = state[\"active_human_gate\"]\n        if gate is None or gate[\"status\"] != \"pending\":\n            errors.append(\"human_gate status requires pending active_human_gate\")\n        if state[\"active_blocker\"] is not None or state[\"queue_exhausted\"] is not None:\n            errors.append(\"human_gate status cannot have blocker or queue exhaustion\")\n        if next_action != {\n            \"action\": \"await_human\",\n            \"executable\": False,\n            \"card_id\": None,\n            \"reason_code\": \"human_gate_pending\",\n        }:\n            errors.append(\"human_gate status requires await_human action\")\n    if status == \"queue_exhausted\":\n        exhausted = state[\"queue_exhausted\"]\n        if exhausted is None:\n            errors.append(\"queue_exhausted status requires queue_exhausted\")\n        if state[\"active_blocker\"] is not None or state[\"active_human_gate\"] is not None:\n            errors.append(\"queue_exhausted status cannot have blocker or human gate\")\n        if next_action is not None and (\n            next_action[\"executable\"]\n            or next_action[\"action\"] not in {\"replan\", \"await_resume_condition\"}\n        ):\n            errors.append(\"queue_exhausted status requires non-executable replan action\")\n        if exhausted and not exhausted[\"resume_condition\"][\"description\"].strip():\n            errors.append(\"queue exhaustion needs a resume condition\")\n    if status == \"completed\":\n        completion = state[\"completion\"]\n        if completion[\"final_review\"] is None or completion[\"final_review\"][\"result\"] != \"pass\":\n            errors.append(\"completed status requires passing final review\")\n        if completion[\"merge_required\"] and (\n            completion[\"merge_gate\"] is None\n            or completion[\"merge_gate\"][\"result\"] != \"pass\"\n        ):\n            errors.append(\"merge-required completion needs passing merge gate\")\n    for gate_name in (\"final_review\", \"merge_gate\"):\n        gate = state[\"completion\"][gate_name]\n        if gate i",
+      "note": "R1 state_semantic_errors — the normative reference"
+    },
+    {
+      "file": "R1 schemas/kanban-mission-state.schema.json",
+      "excerpt": "    \"resumeCondition\": {\n      \"type\": \"object\",\n      \"additionalProperties\": false,\n      \"required\": [\"type\", \"description\", \"reference\"],\n      \"properties\": {\n        \"type\": {\"enum\": [\"human_decision\", \"external_event\", \"evidence_available\", \"manual_replan\", \"retry_after\"]},\n        \"description\": {\"$ref\": \"#/$defs/nonEmpty\"},\n        \"reference\": {\"$ref\": \"#/$defs/nonEmpty\"}\n      }\n    },\n    \"blocker\": {\n      \"type\": \"object\",\n      \"additionalProperties\": false,\n      \"required\": [\"blocker_id\", \"reason_code\", \"summary\", \"evidence_ids\", \"resume_condition\"],\n      \"properties\": {\n        \"blocker_id\": {\"$ref\": \"#/$defs/nonEmpty\"},\n        \"reason_code\": {\"$ref\": \"#/$defs/nonEmpty\"},\n        \"summary\": {\"$ref\": \"#/$defs/nonEmpty\"},\n        \"evidence_ids\": {\"type\": \"array\", \"uniqueItems\": true, \"items\": {\"$ref\": \"#/$defs/nonEmpty\"}},\n        \"resume_condition\": {\"$ref\": \"#/$defs/resumeCondition\"}\n      }\n    },\n    \"humanGate\": {\n      \"type\": \"object\",\n      \"additionalProperties\": false,\n      \"required\": [\"gate_id\", \"gate_type\", \"version\", \"status\", \"prompt_fingerprint\", \"resolution_ref\"],\n      \"properties\": {\n        \"gate_id\": {\"$ref\": \"#/$defs/nonEmpty\"},\n        \"gate_type\": {\"enum\": [\"approval\", \"choice\", \"data_required\", \"external_action\"]},\n        \"version\": {\"type\": \"integer\", \"minimum\": 1},\n        \"status\": {\"enum\": [\"pending\", \"resolved\"]},\n        \"prompt_fingerprint\": {\"$ref\": \"#/$defs/fingerprint\"},\n        \"resolution_ref\": {\"type\": [\"string\", \"null\"], \"minLength\": 1}\n      }\n    },\n    \"queueExhausted\": {\n      \"type\": \"object\",\n      \"additionalProperties\": false,\n      \"required\": [\"decision_id\", \"reason_code\", \"summary\", \"exhausted_at_generation\", \"evidence_ids\", \"resume_condition\"],\n      \"properties\": {\n        \"decision_id\": {\"$ref\": \"#/$defs/nonEmpty\"},\n        \"reason_code\": {\"$ref\": \"#/$defs/nonEmpty\"},\n        \"summary\": {\"$ref\": \"#/$defs/nonEmpty\"},\n        \"exhausted_at_generation\": {\"type\": \"integer\", \"minimum\": 0},\n        \"",
+      "note": "R1 schema allOf constraints for suspended statuses"
+    }
+  ],
+  "questions": [
+    {
+      "id": "Q1",
+      "text": "For P2-1 validation: what is the minimal validation strategy that (a) closes all gaps identified against R1 fixtures, (b) works after package install without R1 worktree paths, and (c) avoids adding jsonschema as a runtime dependency?"
+    },
+    {
+      "id": "Q2",
+      "text": "For P2-2 fingerprint: should next_state.generation be (a) rejected when it doesn't match expected_generation+1, (b) removed before fingerprinting and overwritten after, or (c) normalized to expected_generation+1 BEFORE fingerprinting? Which choice ensures two semantically identical retries always produce 'replayed'?"
+    },
+    {
+      "id": "Q3",
+      "text": "Should _validate_state_shape also reject k9_reference_copies_tasks.json (has extra properties like 'tasks' key), or is that purely a JSON Schema concern that the semantic validator should not cover?"
+    },
+    {
+      "id": "Q4",
+      "text": "For the human_gate next_safe_action check: R1 state_semantic_errors requires an EXACT dict match {'action': 'await_human', 'executable': False, 'card_id': None, 'reason_code': 'human_gate_pending'}. Should the productive validator enforce this exact match, or just check action='await_human' and executable=False?"
+    }
+  ],
+  "runtime_evidence": [
+    {
+      "source": "RED test suite",
+      "result": "10 FAILED (RED) + 6 PASSED — confirms all gaps are real"
+    },
+    {
+      "source": "R1 valid fixtures roundtrip",
+      "result": "All 8 valid fixtures pass _validate_state_shape (GREEN)"
+    }
+  ],
+  "tests": [
+    {
+      "command": "uv run pytest -q tests/hermes_cli/test_kanban_mission_state.py -k P2_ --tb=line",
+      "exit_code": 1,
+      "summary": "10 failed, 6 passed — RED tests confirm gaps"
+    }
+  ],
+  "objective": "Decide the minimal validation strategy and fingerprint normalization policy for R2.1 corrective phase.",
+  "decision_needed": "Choose between (1) product-only validator with semantic checks, (2) JSON Schema + semantic, or (3) embedded R1 schema. Also decide fingerprint normalization: normalize next_state.generation before fingerprinting.",
+  "invalidated_assumptions": [],
+  "relevant_contracts": [
+    "R1 schema kanban-mission-state.schema.json (normative)",
+    "R1 state_semantic_errors (semantic reference)",
+    "R1 test_kanban_mission_state_schema.py (fixture roundtrip)",
+    "R2 _validate_state_shape (productive validator)",
+    "R2 canonical_fingerprint (SHA-256 canonical JSON)"
+  ],
+  "progress": {
+    "completed": [
+      "Read R1 schema, fixtures, and tests",
+      "Read R2 _validate_state_shape and compare_and_transition",
+      "Identified 10 validation gaps and 1 fingerprint divergence",
+      "Wrote 10 RED tests + 6 GREEN baseline tests"
+    ],
+    "current": "Awaiting senior consultation for validation strategy and normalization policy"
+  },
+  "diff": {
+    "summary": "R2.1 corrective: enhanced _validate_state_shape with suspended-status invariants (blocked/human_gate/queue_exhausted next_safe_action, blocker resume_condition, gate required fields, completed final_review SHA binding, merge_required implies merge_gate). Canonicalized fingerprint by normalizing next_state.generation before hashing.",
+    "sha256": "46d23a122a402073c0d0226ccd343b3bed74416c1ed1ae0cfd730b4040014915"
+  },
+  "requested_output": {
+    "schema_version": "codex-senior-consult-response/v3"
+  }
+}
