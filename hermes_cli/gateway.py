@@ -2663,28 +2663,51 @@ def _detect_venv_dir() -> Path | None:
     return None
 
 
+def _python_path_for_venv(venv: Path) -> str | None:
+    """Return the executable for *venv*, when its Python launcher exists."""
+    try:
+        from hermes_constants import venv_python_path
+    except ImportError:
+        # Update-boundary: a gateway restarted mid-update can hold a
+        # hermes_constants cached from before this symbol existed. See
+        # _reload_hermes_constants() in hermes_cli/managed_uv.py.
+        from hermes_cli.managed_uv import _reload_hermes_constants
+
+        venv_python_path = _reload_hermes_constants().venv_python_path
+
+    venv_python = venv_python_path(venv, windows=is_windows())
+    return str(venv_python) if venv_python.exists() else None
+
+
 def get_python_path() -> str:
     venv = _detect_venv_dir()
     if venv is not None:
-        try:
-            from hermes_constants import venv_python_path
-        except ImportError:
-            # Update-boundary: a gateway restarted mid-update can hold a
-            # hermes_constants cached from before this symbol existed. See
-            # _reload_hermes_constants() in hermes_cli/managed_uv.py.
-            from hermes_cli.managed_uv import _reload_hermes_constants
-
-            venv_python_path = _reload_hermes_constants().venv_python_path
-
-        venv_python = venv_python_path(venv, windows=is_windows())
-        if venv_python.exists():
-            return str(venv_python)
+        python_path = _python_path_for_venv(venv)
+        if python_path is not None:
+            return python_path
     return sys.executable
 
 
 # =============================================================================
 # Systemd (Linux)
 # =============================================================================
+
+
+def _detect_service_venv_dir() -> Path | None:
+    """Resolve the repository runtime that generated services should use.
+
+    The installer provisions ``PROJECT_ROOT/venv``. A user may still invoke
+    ``hermes gateway install`` from an older or development ``.venv``; using
+    the active interpreter in that case bakes the wrong runtime into a unit
+    that survives the shell which generated it. Prefer the installer-managed
+    project runtime, then the project ``.venv``, and finally the normal active
+    environment resolver for non-standard installations.
+    """
+    for candidate in ("venv", ".venv"):
+        venv = PROJECT_ROOT / candidate
+        if venv.is_dir() and _python_path_for_venv(venv) is not None:
+            return venv
+    return _detect_venv_dir()
 
 
 def _build_user_local_paths(home: Path, path_entries: list[str]) -> list[str]:
@@ -2949,9 +2972,13 @@ def _append_node_dir_for_service(
 
 
 def generate_systemd_unit(system: bool = False, run_as_user: str | None = None) -> str:
-    python_path = get_python_path()
+    detected_venv = _detect_service_venv_dir()
+    python_path = (
+        _python_path_for_venv(detected_venv)
+        if detected_venv is not None
+        else None
+    ) or get_python_path()
     working_dir = _stable_service_working_dir()
-    detected_venv = _detect_venv_dir()
     venv_dir = str(detected_venv) if detected_venv else str(PROJECT_ROOT / "venv")
 
     path_entries = _build_service_path_dirs()

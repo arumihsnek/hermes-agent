@@ -100,6 +100,102 @@ def _make_source(path: Path) -> dict[str, int]:
     return {"sessions": 3, "messages": 21}
 
 
+def test_async_delegations_origin_session_id_reconciles_idempotently(
+    tmp_path: Path,
+) -> None:
+    """A legacy async_delegations table gains the canonical column once."""
+    path = tmp_path / "legacy-async-delegations.db"
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE async_delegations (
+                delegation_id TEXT PRIMARY KEY,
+                origin_session TEXT NOT NULL,
+                origin_ui_session_id TEXT NOT NULL DEFAULT '',
+                parent_session_id TEXT,
+                state TEXT NOT NULL,
+                dispatched_at REAL NOT NULL,
+                completed_at REAL,
+                updated_at REAL NOT NULL,
+                event_json TEXT,
+                result_json TEXT,
+                delivery_state TEXT NOT NULL DEFAULT 'pending',
+                delivery_attempts INTEGER NOT NULL DEFAULT 0,
+                delivered_at REAL,
+                owner_pid INTEGER,
+                owner_started_at INTEGER,
+                task_json TEXT,
+                delivery_claim TEXT,
+                delivery_claimed_at REAL
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    for _ in range(2):
+        db = SessionDB(db_path=path)
+        db.close()
+
+    with sqlite3.connect(str(path)) as verify:
+        columns = {
+            row[1] for row in verify.execute("PRAGMA table_info(async_delegations)")
+        }
+    assert "origin_session_id" in columns
+
+
+def test_recovery_preserves_async_delegation_origin_session_id(
+    tmp_path: Path,
+) -> None:
+    """Recovery retains the raw api_server session wake target exactly."""
+    source = tmp_path / "source.db"
+    output = tmp_path / "recovered.db"
+    _make_source(source)
+
+    # Simulate a source database from a build where the runtime table already
+    # carried the field but the canonical recovery schema did not.
+    with sqlite3.connect(str(source)) as conn:
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(async_delegations)")
+        }
+        if "origin_session_id" not in columns:
+            conn.execute(
+                "ALTER TABLE async_delegations "
+                "ADD COLUMN origin_session_id TEXT NOT NULL DEFAULT ''"
+            )
+        conn.execute(
+            "UPDATE async_delegations SET origin_session_id=? "
+            "WHERE delegation_id=?",
+            ("api-origin-session-42", "delegation-1"),
+        )
+
+    report = recover_session_database(
+        source,
+        output,
+        work_dir=tmp_path,
+    )
+
+    assert report["verified"] is True
+    assert report["verification"]["integrity_check"] == ["ok"]
+    assert report["verification"]["foreign_key_check"] == []
+    with sqlite3.connect(str(output)) as verify:
+        columns = {
+            row[1] for row in verify.execute("PRAGMA table_info(async_delegations)")
+        }
+        value = verify.execute(
+            "SELECT origin_session_id FROM async_delegations "
+            "WHERE delegation_id=?",
+            ("delegation-1",),
+        ).fetchone()[0]
+        assert verify.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+        assert verify.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    assert "origin_session_id" in columns
+    assert value == "api-origin-session-42"
+
+
 def _orphan_fts_schema(path: Path) -> None:
     conn = sqlite3.connect(str(path), isolation_level=None)
     try:
@@ -646,6 +742,5 @@ def test_partial_recovery_clears_only_unreadable_system_prompt_refs(
         )
     finally:
         conn.close()
-
 
 

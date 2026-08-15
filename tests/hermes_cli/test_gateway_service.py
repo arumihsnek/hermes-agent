@@ -1016,20 +1016,37 @@ class TestHermesHomeForTargetUser:
 
 
 class TestGeneratedUnitUsesDetectedVenv:
-    def test_systemd_unit_uses_dot_venv_when_detected(self, tmp_path, monkeypatch):
-        dot_venv = tmp_path / ".venv"
-        dot_venv.mkdir()
-        (dot_venv / "bin").mkdir()
+    def test_systemd_unit_prefers_canonical_venv_over_active_dot_venv(
+        self, tmp_path, monkeypatch
+    ):
+        canonical_venv = tmp_path / "venv"
+        stale_venv = tmp_path / ".venv"
+        for venv in (canonical_venv, stale_venv):
+            (venv / "bin").mkdir(parents=True)
+            (venv / "bin" / "python").touch()
 
-        monkeypatch.setattr(gateway_cli, "_detect_venv_dir", lambda: dot_venv)
-        monkeypatch.setattr(gateway_cli, "get_python_path", lambda: str(dot_venv / "bin" / "python"))
+        monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", tmp_path)
+        monkeypatch.setattr(gateway_cli.sys, "prefix", str(stale_venv))
+        monkeypatch.setattr(gateway_cli.sys, "base_prefix", str(tmp_path / "base"))
+        monkeypatch.setenv("VIRTUAL_ENV", str(stale_venv))
+        monkeypatch.setattr(
+            gateway_cli,
+            "get_hermes_home",
+            lambda: tmp_path / ".hermes",
+        )
 
         unit = gateway_cli.generate_systemd_unit(system=False)
 
-        assert f"VIRTUAL_ENV={dot_venv}" in unit
-        assert f"{dot_venv}/bin" in unit
-        # Must NOT contain a hardcoded /venv/ path
-        assert "/venv/" not in unit or "/.venv/" in unit
+        assert (
+            f"ExecStart={canonical_venv / 'bin' / 'python'} "
+            "-m hermes_cli.main gateway run"
+        ) in unit
+        assert f'Environment="VIRTUAL_ENV={canonical_venv}"' in unit
+        assert (
+            f"ExecStopPost=-{canonical_venv / 'bin' / 'python'} "
+            "-m gateway.cgroup_cleanup"
+        ) in unit
+        assert str(stale_venv) not in unit
 
 
 class TestGeneratedUnitIncludesLocalBin:
@@ -2034,4 +2051,3 @@ class TestRetryLaunchctlBootstrapUntilRegistered:
         )
         assert ok is False
         assert list_calls["n"] >= 1
-
