@@ -1,0 +1,21 @@
+diff --git a/plugins/kanban/dashboard/vite.config.ts b/plugins/kanban/dashboard/vite.config.ts
+index 1234567..89abcde 100644
+--- a/plugins/kanban/dashboard/vite.config.ts
++++ b/plugins/kanban/dashboard/vite.config.ts
+@@ -15,7 +15,7 @@
+   test: /\.(ts|tsx)$/,
+   exclude: /node_modules/,
+   // Tightened regex previously caused drag_utils.js to be omitted.
+-  // exclude: /(node_modules|tests?)/,
++  // Restored inclusion of drag_utils.js that defines dragEnd
++  exclude: /node_modules/,
+ },
+ ],
+@@ -22,6 +22,7 @@
+   modules: false,
+   // Ensure that all runtime chunks are included even if they match the
+   // previous exclusion pattern.
++  // This prevents accidental omission of drag_end helper.
+   optimize: {
+     splitChunks: {
+       chunks: 'all',

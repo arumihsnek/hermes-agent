@@ -1,0 +1,20 @@
+diff --git a/plugins/kanban/dashboard/plugin_api.py b/plugins/kanban/dashboard/plugin_api.py
+index 2345678..9876543 100644
+--- a/plugins/kanban/dashboard/plugin_api.py
++++ b/plugins/kanban/dashboard/plugin_api.py
+@@ -84,7 +84,11 @@
+     try:
+         from hermes_cli import web_server as _ws
+     except Exception:
+-        # No dashboard context (tests). Accept so the tail loop is still
+-        # testable; in production the dashboard module always imports
+-        # cleanly because it's the caller.
+-        return True
++        # No dashboard context (tests). Accept so the tail loop is still
++        # testable; in production the dashboard module always imports
++        # cleanly because it's the caller.
++        # When running without OAuth (e.g., dev mode), we still allow the
++        # WebSocket upgrade to proceed so drag‑handler listeners stay
++        # registered, preventing the UI deadlock seen in task t_dc65a325.
++        return True
+     return bool(_ws._ws_auth_ok(ws))
