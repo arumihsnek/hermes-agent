@@ -61,6 +61,79 @@ def _make_agent(session_db=None, session_id="sess-codex"):
     return agent
 
 
+def _make_codex_session_with_initial_user_echo(*, include_steer=False):
+    """Return a real session adapter whose fake wire echoes turn/start input."""
+    from tests.agent.transports.test_codex_app_server_session import (
+        FakeClient,
+        make_session,
+    )
+
+    client = FakeClient()
+
+    def request_handler(method, params):
+        if method == "thread/start":
+            return {"thread": {"id": "thread-1"}}
+        if method == "turn/start":
+            client.queue_notification(
+                "item/completed",
+                threadId="thread-1",
+                turnId="turn-1",
+                item={
+                    "type": "userMessage",
+                    "id": "user-echo",
+                    "clientId": params.get("clientUserMessageId"),
+                    "content": [{"type": "text", "text": "USER_TURN"}],
+                },
+            )
+            if include_steer:
+                client.queue_notification(
+                    "item/completed",
+                    threadId="thread-1",
+                    turnId="turn-1",
+                    item={
+                        "type": "userMessage",
+                        "id": "user-steer",
+                        "clientId": "steer-1",
+                        "content": [{"type": "text", "text": "STEER_TURN"}],
+                    },
+                )
+            client.queue_notification(
+                "item/completed",
+                threadId="thread-1",
+                turnId="turn-1",
+                item={
+                    "type": "commandExecution",
+                    "id": "command-1",
+                    "command": "printf tool",
+                    "cwd": "/tmp",
+                    "status": "completed",
+                    "aggregatedOutput": "TOOL_RESULT",
+                    "exitCode": 0,
+                    "commandActions": [],
+                },
+            )
+            client.queue_notification(
+                "item/completed",
+                threadId="thread-1",
+                turnId="turn-1",
+                item={
+                    "type": "agentMessage",
+                    "id": "assistant-1",
+                    "text": "CODEX_ASSISTANT",
+                },
+            )
+            client.queue_notification(
+                "turn/completed",
+                threadId="thread-1",
+                turn={"id": "turn-1", "status": "completed", "error": None},
+            )
+            return {"turn": {"id": "turn-1"}}
+        return {}
+
+    client._request_handler = request_handler
+    return make_session(client), client
+
+
 def test_codex_success_flushes_and_reports_persisted():
     """Codex success turn must self-persist and return agent_persisted=True."""
     agent = _make_agent(session_db=None)  # no DB -> flush is a no-op, still True
@@ -159,6 +232,88 @@ def test_codex_turn_persists_each_message_exactly_once():
         import shutil
 
         shutil.rmtree(tmp)
+
+
+def test_codex_initial_user_echo_is_exactly_once_in_memory_and_db():
+    """The Codex turn-start user echo must not create a second Hermes user."""
+    tmp = tempfile.mkdtemp(prefix="codex_initial_echo_")
+    try:
+        db = SessionDB(Path(tmp) / "state.db")
+        sid = "sess-codex-initial-echo"
+        db.create_session(session_id=sid, source="telegram", model="codex")
+
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+            session_db=db,
+            session_id=sid,
+        )
+        agent._session_db_created = True
+        session, client = _make_codex_session_with_initial_user_echo()
+        agent._codex_session = session
+        agent.tool_progress_callback = None
+
+        # Model turn_context._persist_session: the inbound Hermes user already
+        # owns the first durable user row before Codex starts.
+        messages = [{"role": "user", "content": "USER_TURN"}]
+        agent._flush_messages_to_session_db(messages)
+
+        result = run_codex_app_server_turn(
+            agent,
+            user_message="USER_TURN",
+            original_user_message="USER_TURN",
+            messages=messages,
+            effective_task_id="task-1",
+        )
+
+        user_messages = [
+            message for message in result["messages"]
+            if message.get("role") == "user"
+        ]
+        assert len(user_messages) == 1, result["messages"]
+        assert user_messages[0]["content"] == "USER_TURN"
+        assert result["agent_persisted"] is True
+
+        rows = db.get_messages(sid, include_inactive=True)
+        user_rows = [row for row in rows if row["role"] == "user"]
+        assert len(user_rows) == 1, rows
+        assert [row["content"] for row in user_rows] == ["USER_TURN"]
+        assert sum(row["role"] == "tool" for row in rows) == 1
+        assert sum(
+            row["role"] == "assistant" and row["content"] == "CODEX_ASSISTANT"
+            for row in rows
+        ) == 1
+        assert any(
+            row["role"] == "tool" and row["content"] == "TOOL_RESULT"
+            for row in rows
+        )
+
+        turn_start_params = next(
+            params for method, params in client.requests
+            if method == "turn/start"
+        )
+        assert turn_start_params["clientUserMessageId"]
+    finally:
+        import shutil
+
+        shutil.rmtree(tmp)
+
+
+def test_codex_distinct_steer_user_message_is_retained():
+    """Suppressing the initial echo must not discard a later user item."""
+    session, _client = _make_codex_session_with_initial_user_echo(
+        include_steer=True
+    )
+    result = session.run_turn("USER_TURN", turn_timeout=2.0)
+
+    user_messages = [
+        message for message in result.projected_messages
+        if message.get("role") == "user"
+    ]
+    assert [message["content"] for message in user_messages] == ["STEER_TURN"]
 
 
 class TestGatewayPersistedResolution:

@@ -203,6 +203,48 @@ class TestMcpToolCallProjection:
 
 
 class TestUserAndOpaqueProjection:
+    def test_owned_initial_user_message_echo_is_not_projected(self) -> None:
+        projector = CodexEventProjector(
+            initial_user_message_client_id="initial-1"
+        )
+        result = projector.project(
+            {
+                "method": "item/completed",
+                "params": {
+                    "item": {
+                        "type": "userMessage",
+                        "id": "user-1",
+                        "clientId": "initial-1",
+                        "content": [{"type": "text", "text": "same text"}],
+                    }
+                },
+            }
+        )
+
+        assert result.messages == []
+
+    def test_non_owned_user_message_is_projected_even_with_same_text(self) -> None:
+        projector = CodexEventProjector(
+            initial_user_message_client_id="initial-1"
+        )
+        result = projector.project(
+            {
+                "method": "item/completed",
+                "params": {
+                    "item": {
+                        "type": "userMessage",
+                        "id": "user-steer-1",
+                        "clientId": "steer-1",
+                        "content": [{"type": "text", "text": "same text"}],
+                    }
+                },
+            }
+        )
+
+        assert result.messages == [
+            {"role": "user", "content": "same text"}
+        ]
+
     def test_user_message_text_fragments_only(self) -> None:
         item = {
             "type": "userMessage", "id": "u1",

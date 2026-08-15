@@ -6,7 +6,8 @@ OpenAI-shaped `{role, content, tool_calls, tool_call_id}` entries that
 `agent/curator.py` already knows how to read.
 
 Codex emits items with a discriminator field `type`:
-  - userMessage         → {role: "user", content}
+  - userMessage         → {role: "user", content}, except for the owned
+    `turn/start` echo identified by its `clientId`
   - agentMessage        → {role: "assistant", content}
   - reasoning           → stashed in the assistant's "reasoning" field
   - commandExecution    → assistant tool_call(name="exec") + tool result
@@ -72,8 +73,13 @@ class CodexEventProjector:
     Owns the in-progress reasoning content (codex emits reasoning as separate
     items but Hermes stashes it on the next assistant message)."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        initial_user_message_client_id: Optional[str] = None,
+    ) -> None:
         self._pending_reasoning: list[str] = []
+        self._initial_user_message_client_id = initial_user_message_client_id
 
     def project(self, notification: dict) -> ProjectionResult:
         """Project a single notification. Idempotent for non-completion events;
@@ -125,6 +131,16 @@ class CodexEventProjector:
         return ProjectionResult(messages=[msg], final_text=text)
 
     def _project_user_message(self, item: dict) -> ProjectionResult:
+        # Codex echoes the input submitted by turn/start as a userMessage. That
+        # input is already owned by Hermes' turn-context persistence. Match the
+        # protocol identity, rather than text, so a later steer (including one
+        # with identical text) remains a real user message.
+        if (
+            self._initial_user_message_client_id is not None
+            and item.get("clientId") == self._initial_user_message_client_id
+        ):
+            return ProjectionResult()
+
         # codex's userMessage content is a list of UserInput variants. For
         # projection purposes we flatten any text fragments and ignore
         # non-text parts (images, etc.) — Hermes' messages store text only.

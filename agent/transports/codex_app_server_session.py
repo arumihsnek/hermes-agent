@@ -28,6 +28,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -512,7 +513,13 @@ class CodexAppServerSession:
             result.interrupted = True
             self._interrupt_event.clear()
             return result
-        projector = CodexEventProjector()
+        # `turn/start` emits a userMessage item for its input. Give that input
+        # an explicit protocol identity so the projector can omit only this
+        # already-persisted Hermes-owned echo while retaining turn/steer items.
+        client_user_message_id = f"hermes-{uuid.uuid4().hex}"
+        projector = CodexEventProjector(
+            initial_user_message_client_id=client_user_message_id,
+        )
 
         user_input_text = _coerce_turn_input_text(user_input)
 
@@ -523,6 +530,7 @@ class CodexAppServerSession:
                 "turn/start",
                 {
                     "threadId": self._thread_id,
+                    "clientUserMessageId": client_user_message_id,
                     "input": [{"type": "text", "text": user_input_text}],
                 },
                 timeout=10,
