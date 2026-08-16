@@ -162,6 +162,141 @@ class TestLifecycle:
         method_calls = [m for (m, _) in client.requests if m == "thread/start"]
         assert len(method_calls) == 1
 
+    def test_mcp_ready_catalog_allows_exactly_one_turn_start(self):
+        client = FakeClient()
+        client.queue_notification(
+            "mcpServer/startupStatus/updated",
+            serverName="hermes-tools",
+            status="ready",
+        )
+        client._request_handler = lambda method, params: (
+            {"thread": {"id": "thread-fake-001"}}
+            if method == "thread/start" else
+            {"data": [{"name": "hermes-tools", "tools": {"terminal": {}}}]}
+            if method == "mcpServerStatus/list" else
+            {"turn": {"id": "turn-fake-001"}}
+            if method == "turn/start" else {}
+        )
+        client.queue_notification(
+            "turn/completed", threadId="t",
+            turn={"id": "tu1", "status": "completed", "error": None},
+        )
+
+        result = make_session(client, mcp_readiness=True).run_turn("hi", turn_timeout=1)
+
+        assert result.error is None
+        assert [method for method, _ in client.requests].count("turn/start") == 1
+        assert [method for method, _ in client.requests].count("mcpServerStatus/list") == 1
+
+    @pytest.mark.parametrize(
+        "catalog",
+        [
+            [],
+            [{"name": "other", "tools": {"terminal": {}}}],
+            [{"name": "hermes-tools", "tools": {}}],
+        ],
+    )
+    def test_mcp_missing_or_invalid_catalog_fails_closed(self, catalog):
+        client = FakeClient()
+        client.queue_notification(
+            "mcpServer/startupStatus/updated",
+            serverName="hermes-tools", status="ready",
+        )
+        client._request_handler = lambda method, params: (
+            {"thread": {"id": "thread-fake-001"}}
+            if method == "thread/start" else {"data": catalog}
+        )
+
+        result = make_session(client, mcp_readiness=True).run_turn("hi", turn_timeout=1)
+
+        assert result.error and "MCP" in result.error
+        assert not any(method == "turn/start" for method, _ in client.requests)
+
+    @pytest.mark.parametrize("status", ["failed", "cancelled"])
+    def test_mcp_failed_startup_fails_closed(self, status):
+        client = FakeClient()
+        client.queue_notification(
+            "mcpServer/startupStatus/updated",
+            serverName="hermes-tools", status=status,
+        )
+        result = make_session(client, mcp_readiness=True).run_turn("hi", turn_timeout=1)
+        assert result.error and status in result.error
+        assert not any(method == "turn/start" for method, _ in client.requests)
+
+    def test_mcp_disabled_path_does_not_probe(self):
+        client = FakeClient()
+        client.queue_notification(
+            "turn/completed", threadId="t",
+            turn={"id": "tu1", "status": "completed", "error": None},
+        )
+        result = make_session(client, mcp_readiness=False).run_turn("hi", turn_timeout=1)
+        assert result.error is None
+        assert not any(method == "mcpServerStatus/list" for method, _ in client.requests)
+        assert any(method == "turn/start" for method, _ in client.requests)
+
+    def test_mcp_starting_delayed_and_duplicate_ready_notifications_are_correlated(self):
+        client = FakeClient()
+        client.queue_notification("unrelated/event", name="other")
+        client.queue_notification(
+            "mcpServer/startupStatus/updated",
+            serverName="hermes-tools", status="starting",
+        )
+        client.queue_notification(
+            "mcpServer/startupStatus/updated",
+            serverName="other", status="ready",
+        )
+        client.queue_notification(
+            "mcpServer/startupStatus/updated",
+            serverName="hermes-tools", status="ready",
+        )
+        client.queue_notification(
+            "mcpServer/startupStatus/updated",
+            serverName="hermes-tools", status="ready",
+        )
+        client._request_handler = lambda method, params: (
+            {"thread": {"id": "thread-fake-001"}}
+            if method == "thread/start" else
+            {"data": [{"name": "hermes-tools", "tools": {"terminal": {}}}]}
+        )
+        client.queue_notification(
+            "turn/completed", threadId="t",
+            turn={"id": "tu1", "status": "completed", "error": None},
+        )
+        result = make_session(client, mcp_readiness=True).run_turn("hi", turn_timeout=1)
+        assert result.error is None
+        assert [method for method, _ in client.requests].count("mcpServerStatus/list") == 1
+
+    def test_mcp_status_list_method_not_found_fails_closed(self):
+        from agent.transports.codex_app_server import CodexAppServerError
+
+        client = FakeClient()
+        client.queue_notification(
+            "mcpServer/startupStatus/updated",
+            serverName="hermes-tools", status="ready",
+        )
+
+        def reject_status(method, params):
+            if method == "mcpServerStatus/list":
+                raise CodexAppServerError(code=-32601, message="Method not found")
+            return {"thread": {"id": "thread-fake-001"}}
+
+        client._request_handler = reject_status
+        result = make_session(client, mcp_readiness=True).run_turn("hi", turn_timeout=1)
+        assert result.error and "Method not found" in result.error
+        assert not any(method == "turn/start" for method, _ in client.requests)
+
+    def test_mcp_readiness_timeout_fails_closed_with_injected_clock(self):
+        client = FakeClient()
+        clock_values = iter([0.0, 0.0, 2.0])
+        result = make_session(
+            client,
+            mcp_readiness=True,
+            mcp_ready_timeout=1.0,
+            clock=lambda: next(clock_values),
+        ).run_turn("hi", turn_timeout=1)
+        assert result.error and "timed out waiting for MCP" in result.error
+        assert not any(method == "turn/start" for method, _ in client.requests)
+
     def test_thread_start_passes_cwd_only(self):
         """thread/start carries cwd. We intentionally do NOT pass `permissions`
         on this codex version (experimentalApi-gated + requires matching
