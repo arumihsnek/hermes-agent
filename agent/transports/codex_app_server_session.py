@@ -329,6 +329,36 @@ class CodexAppServerSession:
             client_version=_get_hermes_version(),
         )
         # Permission selection is intentionally NOT sent on thread/start.
+        # --- Begin hermes-tools readiness gate ---
+        # Wait for the hermes-tools startupStatus/updated notification with bounded timeout.
+        READINESS_TIMEOUT = 30.0
+        deadline = time.monotonic() + READINESS_TIMEOUT
+        hermes_tools_ready = False
+        while time.monotonic() < deadline:
+            note = self._client.take_notification(timeout=0.5)
+            if note is None:
+                continue
+            if note.get("method") == "mcpServer/startupStatus/updated":
+                params = note.get("params") or {}
+                # Identify the server entry for hermes-tools
+                server_name = params.get("serverName") or params.get("name") or ""
+                if server_name == "hermes-tools":
+                    # Check the status field; must be "ready" for a valid gate.
+                    status = params.get("status")
+                    if status == "ready":
+                        # Ensure a non-empty catalog is present.
+                        catalog = params.get("catalog") or []
+                        if catalog:
+                            hermes_tools_ready = True
+                            break
+                    # If status is something else (failed, cancelled, starting, missing), treat as not ready.
+                # Not the target notification; continue waiting.
+        if not hermes_tools_ready:
+            raise CodexAppServerError(
+                code=-32603,
+                message="hermes-tools not ready: missing or invalid startupStatus/updated notification"
+            )
+        # --- End hermes-tools readiness gate ---
         # Two reasons (live-tested against codex 0.130.0):
         #   1. `thread/start.permissions` is gated behind the experimentalApi
         #      capability on this codex version — we'd have to opt in during
