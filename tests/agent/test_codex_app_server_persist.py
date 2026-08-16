@@ -131,7 +131,7 @@ def _make_codex_session_with_initial_user_echo(*, include_steer=False):
         return {}
 
     client._request_handler = request_handler
-    return make_session(client), client
+    return make_session(client, mcp_readiness=False), client
 
 
 def test_codex_success_flushes_and_reports_persisted():
