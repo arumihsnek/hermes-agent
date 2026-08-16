@@ -154,7 +154,7 @@ class TestTurnInputCoercion:
 class TestLifecycle:
     def test_ensure_started_is_idempotent(self):
         client = FakeClient()
-        s = make_session(client)
+        s = make_session(client, mcp_readiness=False)
         tid_a = s.ensure_started()
         tid_b = s.ensure_started()
         assert tid_a == tid_b == "thread-fake-001"
@@ -303,7 +303,7 @@ class TestLifecycle:
         config.toml [permissions] table). Letting codex use its default
         (read-only unless user configures otherwise) is the documented path."""
         client = FakeClient()
-        s = make_session(client, permission_profile="workspace-write")
+        s = make_session(client, permission_profile="workspace-write", mcp_readiness=False)
         s.ensure_started()
         method, params = next(r for r in client.requests if r[0] == "thread/start")
         assert params["cwd"] == "/tmp"
@@ -311,7 +311,7 @@ class TestLifecycle:
 
     def test_close_idempotent(self):
         client = FakeClient()
-        s = make_session(client)
+        s = make_session(client, mcp_readiness=False)
         s.ensure_started()
         s.close()
         s.close()
@@ -334,7 +334,7 @@ class TestRunTurn:
             threadId="t",
             turn={"id": "tu1", "status": "completed", "error": None},
         )
-        s = make_session(client)
+        s = make_session(client, mcp_readiness=False)
         r = s.run_turn("hi", turn_timeout=2.0)
         assert r.final_text == "hello world"
         assert r.interrupted is False
@@ -403,6 +403,7 @@ class TestRunTurn:
         session = make_session(
             client,
             request_routing=_ServerRequestRouting(auto_approve_exec=True),
+            mcp_readiness=False,
         )
 
         result = session.run_turn("delegate then continue", turn_timeout=2.0)
@@ -438,7 +439,7 @@ class TestRunTurn:
             "turn/completed", threadId="t",
             turn={"id": "tu1", "status": "completed", "error": None},
         )
-        s = make_session(client)
+        s = make_session(client, mcp_readiness=False)
         r = s.run_turn("do stuff", turn_timeout=2.0)
         assert r.tool_iterations == 2
         # Each tool item produces (assistant, tool) — 2*2 + final assistant = 5 msgs
@@ -465,7 +466,7 @@ class TestRunTurn:
             return {"thread": {"id": "t"}, "activePermissionProfile": {"id": "x"}}
 
         client._request_handler = boom
-        s = make_session(client)
+        s = make_session(client, mcp_readiness=False)
         r = s.run_turn("hi", turn_timeout=2.0)
         assert r.error is not None
         assert "turn/start failed" in r.error
@@ -493,7 +494,7 @@ class TestRunTurn:
             return {"thread": {"id": "t"}, "activePermissionProfile": {"id": "x"}}
 
         client._request_handler = stall
-        s = make_session(client)
+        s = make_session(client, mcp_readiness=False)
         r = s.run_turn("hi", turn_timeout=2.0)
         assert r.error is not None
         assert "turn/start timed out" in r.error
@@ -506,7 +507,7 @@ class TestRunTurn:
 
     def test_steer_appends_input_to_active_turn(self):
         client = FakeClient()
-        s = make_session(client)
+        s = make_session(client, mcp_readiness=False)
         s.ensure_started()
         with s._active_turn_lock:
             s._active_turn_id = "turn-live-123"
@@ -562,7 +563,7 @@ class TestCompactThread:
             turn={"id": "compact-turn-1", "status": "completed", "error": None},
         )
 
-        r = make_session(client).compact_thread(turn_timeout=2.0)
+        r = make_session(client, mcp_readiness=False).compact_thread(turn_timeout=2.0)
 
         assert ("thread/compact/start", {"threadId": "thread-fake-001"}) in client.requests
         assert r.error is None
@@ -624,7 +625,7 @@ class TestCompactThread:
             },
         )
 
-        result = make_session(client).compact_thread(turn_timeout=2.0)
+        result = make_session(client, mcp_readiness=False).compact_thread(turn_timeout=2.0)
 
         assert result.error is None
         assert result.turn_id == "compact-turn-1"
@@ -650,7 +651,7 @@ class TestServerRequestRouting:
             "turn/completed", threadId="t",
             turn={"id": "tu1", "status": "completed", "error": None},
         )
-        s = make_session(client)
+        s = make_session(client, mcp_readiness=False)
         s.run_turn("hi", turn_timeout=1.0)
         assert any(
             rid == "req-3" and code == -32601
@@ -699,6 +700,7 @@ class TestServerRequestRouting:
             client,
             approval_callback=cb,
             on_event=events.append,
+            mcp_readiness=False,
         )
         s.run_turn("hi", turn_timeout=1.0)
 
@@ -727,7 +729,7 @@ class TestServerRequestRouting:
         )
         # No callback, but routing says auto-approve. Should approve.
         s = make_session(client, request_routing=_ServerRequestRouting(
-            auto_approve_exec=True))
+            auto_approve_exec=True), mcp_readiness=False)
         s.run_turn("hi", turn_timeout=1.0)
         assert ("r1", {"decision": "accept"}) in client.responses
 
@@ -755,7 +757,7 @@ class TestApprovalPromptEnrichment:
         def cb(command, description, *, allow_permanent=True):
             captured["description"] = description
             return "once"
-        s = make_session(client, approval_callback=cb)
+        s = make_session(client, approval_callback=cb, mcp_readiness=False)
         s.run_turn("hi", turn_timeout=1.0)
         # Session cwd is /tmp by default in make_session()
         assert "/tmp" in captured["description"]
@@ -790,7 +792,7 @@ class TestApprovalPromptEnrichment:
             captured["command"] = command
             captured["description"] = description
             return "once"
-        s = make_session(client, approval_callback=cb)
+        s = make_session(client, approval_callback=cb, mcp_readiness=False)
         s.run_turn("hi", turn_timeout=1.0)
         # Both add and update kinds should be in the summary
         assert "1 add" in captured["command"] or "1 add" in captured["description"]
@@ -817,7 +819,7 @@ class TestApprovalPromptEnrichment:
         def cb(command, description, *, allow_permanent=True):
             captured["command"] = command
             return "once"
-        s = make_session(client, approval_callback=cb)
+        s = make_session(client, approval_callback=cb, mcp_readiness=False)
         s.run_turn("hi", turn_timeout=1.0)
         # Falls back to the reason
         assert "apply some changes" in captured["command"]
@@ -850,7 +852,7 @@ class TestSessionRetirement:
             threadId="t",
             turnId="tu1",
         )
-        s = make_session(client)
+        s = make_session(client, mcp_readiness=False)
         r = s.run_turn(
             "hi",
             turn_timeout=0.05,
@@ -879,7 +881,7 @@ class TestSessionRetirement:
             },
             threadId="t", turnId="tu1",
         )
-        s = make_session(client)
+        s = make_session(client, mcp_readiness=False)
         monotonic_values = iter([1000.0, 999.0, 999.0, 999.0, 1000.2])
         with patch.object(
             session_mod.time,
@@ -920,7 +922,7 @@ class TestSessionRetirement:
             "turn/completed", threadId="t",
             turn={"id": "tu1", "status": "completed", "error": None},
         )
-        s = make_session(client)
+        s = make_session(client, mcp_readiness=False)
         r = s.run_turn(
             "tool then talk", turn_timeout=2.0,
             notification_poll_timeout=0.01,
@@ -944,7 +946,7 @@ class TestSessionRetirement:
         thread), the inter-iteration is_alive check breaks the loop
         instead of waiting on a queue that will never fill."""
         client = FakeClient()
-        s = make_session(client)
+        s = make_session(client, mcp_readiness=False)
         s.ensure_started()
         # Simulate subprocess death by setting _closed (FakeClient's
         # is_alive returns False when closed).
@@ -966,7 +968,7 @@ class TestThreadStartCrossFill:
 
     def test_thread_id_under_thread_key(self):
         client = FakeClient()
-        s = make_session(client)
+        s = make_session(client, mcp_readiness=False)
         tid = s.ensure_started()
         assert tid == "thread-fake-001"
 
@@ -981,7 +983,7 @@ class TestThreadStartCrossFill:
             if method == "thread/start" else
             {"turn": {"id": "tu1"}}
         )
-        s = make_session(client)
+        s = make_session(client, mcp_readiness=False)
         with pytest.raises(CodexAppServerError, match="no thread id"):
             s.ensure_started()
 
