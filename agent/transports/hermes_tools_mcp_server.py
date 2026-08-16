@@ -24,6 +24,15 @@ Scope (what we expose):
     heartbeat/show/list/create/            handoff (stateless: read env var,
     unblock/link)                          write ~/.hermes/kanban.db)
 
+Authorization: the exposed surface is the intersection of EXPOSED_TOOLS
+with the parent Hermes turn's effective toolsets. The codex runtime
+forwards the parent's platform-resolved toolset list via
+HERMES_EFFECTIVE_TOOLSETS / HERMES_DISABLED_TOOLSETS (codex does not
+inherit parent env into MCP children); when present we build schemas
+through get_tool_definitions(enabled_toolsets=...) so the normal
+registry check_fn security still applies, and when absent we fall back
+to every registered tool (historical behavior).
+
 What we DO NOT expose:
   - terminal / shell                     — codex's own shell tool
   - read_file / write_file / patch       — codex's apply_patch + shell
@@ -62,6 +71,33 @@ _JSON_TO_PY = {
     "array": list,
     "object": dict,
 }
+
+
+def _parse_toolset_list_env(name: str) -> Optional[list[str]]:
+    """Parse a comma-joined toolset env var, or None when absent/empty."""
+    raw = os.environ.get(name, "")
+    if not raw:
+        return None
+    parsed = [t.strip() for t in raw.split(",") if t.strip()]
+    return parsed or None
+
+
+def _parent_effective_toolsets() -> Optional[list[str]]:
+    """The parent Hermes turn's effective enabled toolsets when the codex
+    runtime forwarded them (HERMES_EFFECTIVE_TOOLSETS); None when absent.
+
+    The CLI/gateway resolve ``platform_toolsets.<platform>`` into
+    ``AIAgent.enabled_toolsets`` and the codex runtime forwards that list
+    across the app-server boundary because codex does not inherit the
+    parent env into this subprocess. Absent ⇒ no explicit context ⇒ keep
+    the historical default surface (everything registered here)."""
+    return _parse_toolset_list_env("HERMES_EFFECTIVE_TOOLSETS")
+
+
+def _parent_disabled_toolsets() -> Optional[list[str]]:
+    """The parent turn's disabled toolsets (HERMES_DISABLED_TOOLSETS), or
+    None when the runtime did not forward them."""
+    return _parse_toolset_list_env("HERMES_DISABLED_TOOLSETS")
 
 
 def _signature_from_schema(schema: dict | None) -> tuple[inspect.Signature, dict[str, type]]:
@@ -181,11 +217,37 @@ def _build_server() -> Any:
 
     # Pull authoritative Hermes tool schemas for the ones we expose, so
     # MCP clients see the same parameter docs Hermes gives the model.
-    all_defs = {
-        td["function"]["name"]: td["function"]
-        for td in (get_tool_definitions(quiet_mode=True) or [])
-        if isinstance(td, dict) and td.get("type") == "function"
-    }
+    #
+    # The parent Hermes turn (AIAgent) is authoritative for the effective
+    # tool surface: the CLI/gateway resolve platform_toolsets.<platform>
+    # into enabled_toolsets and pass them to the agent. Codex does not
+    # inherit that per-session context into this subprocess's env (it
+    # builds MCP child env from the static config.toml env table), so the
+    # codex runtime forwards it explicitly via HERMES_EFFECTIVE_TOOLSETS
+    # / HERMES_DISABLED_TOOLSETS. When present, intersect the exposed
+    # surface with the parent's authorized toolsets while still applying
+    # the normal registry check_fn gating. When absent, fall back to the
+    # historical behavior (every registered tool in this process).
+    effective_toolsets = _parent_effective_toolsets()
+    if effective_toolsets is not None:
+        all_defs = {
+            td["function"]["name"]: td["function"]
+            for td in (
+                get_tool_definitions(
+                    enabled_toolsets=effective_toolsets,
+                    disabled_toolsets=_parent_disabled_toolsets(),
+                    quiet_mode=True,
+                )
+                or []
+            )
+            if isinstance(td, dict) and td.get("type") == "function"
+        }
+    else:
+        all_defs = {
+            td["function"]["name"]: td["function"]
+            for td in (get_tool_definitions(quiet_mode=True) or [])
+            if isinstance(td, dict) and td.get("type") == "function"
+        }
 
     exposed_count = 0
 

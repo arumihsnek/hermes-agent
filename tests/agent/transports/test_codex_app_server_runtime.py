@@ -340,3 +340,179 @@ class TestSpawnEnvSecretStripping:
         env = self._capture_spawn_env(monkeypatch)
         assert env.get("OPENAI_API_KEY") == "sk-codex-needs-this"
 
+
+
+# ---------------------------------------------------------------------------
+# hermes-tools MCP callback context forwarding (agent/codex_runtime.py)
+#
+# Codex builds the hermes-tools MCP subprocess env from the static
+# config.toml env table, not from the parent env, so the parent turn's
+# effective toolset context is forwarded via per-spawn `-c` overrides on
+# mcp_servers.hermes-tools.env.<KEY>. These tests pin the boundary helper
+# (codex_mcp_context_args) and its wiring into the session client factory.
+# ---------------------------------------------------------------------------
+
+class TestCodexMcpContextArgs:
+    """agent/codex_runtime.codex_mcp_context_args() builds the `-c` args."""
+
+    def test_forwards_effective_toolsets_from_agent(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from agent.codex_runtime import codex_mcp_context_args
+
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
+        agent = SimpleNamespace(
+            enabled_toolsets=["web", "kanban", "skills"],
+            disabled_toolsets=None,
+        )
+        args = codex_mcp_context_args(agent)
+        assert (
+            'mcp_servers.hermes-tools.env.HERMES_EFFECTIVE_TOOLSETS="web,kanban,skills"'
+            in args
+        )
+
+    def test_forwards_disabled_toolsets(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from agent.codex_runtime import codex_mcp_context_args
+
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
+        agent = SimpleNamespace(
+            enabled_toolsets=["web"],
+            disabled_toolsets=["kanban"],
+        )
+        args = codex_mcp_context_args(agent)
+        assert (
+            'mcp_servers.hermes-tools.env.HERMES_DISABLED_TOOLSETS="kanban"' in args
+        )
+
+    def test_forwards_worker_identity_when_dispatcher_owned(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from agent.codex_runtime import codex_mcp_context_args
+
+        monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
+        monkeypatch.setenv("HERMES_KANBAN_DB", "/tmp/board/kanban.db")
+        agent = SimpleNamespace(enabled_toolsets=None, disabled_toolsets=None)
+        args = codex_mcp_context_args(agent)
+        assert 'mcp_servers.hermes-tools.env.HERMES_KANBAN_TASK="t_worker"' in args
+        assert (
+            'mcp_servers.hermes-tools.env.HERMES_KANBAN_DB="/tmp/board/kanban.db"'
+            in args
+        )
+
+    def test_no_worker_identity_when_not_dispatcher_owned(self, monkeypatch):
+        """A cron job fired in-process from a worker must not leak the
+        worker's identity across the codex boundary."""
+        from types import SimpleNamespace
+
+        from agent.codex_runtime import codex_mcp_context_args
+        from agent.delegation_context import (
+            enter_non_dispatcher_owned_context,
+            exit_non_dispatcher_owned_context,
+        )
+
+        monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
+        agent = SimpleNamespace(enabled_toolsets=None, disabled_toolsets=None)
+        token = enter_non_dispatcher_owned_context()
+        try:
+            args = codex_mcp_context_args(agent)
+        finally:
+            exit_non_dispatcher_owned_context(token)
+        assert not any("HERMES_KANBAN_TASK" in a for a in args)
+
+    def test_forwards_delegated_child_marker(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from agent.codex_runtime import codex_mcp_context_args
+
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        monkeypatch.setenv("HERMES_DELEGATED_CHILD_CONTEXT", "1")
+        agent = SimpleNamespace(enabled_toolsets=None, disabled_toolsets=None)
+        args = codex_mcp_context_args(agent)
+        assert (
+            'mcp_servers.hermes-tools.env.HERMES_DELEGATED_CHILD_CONTEXT="1"' in args
+        )
+
+    def test_toml_escapes_special_values(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from agent.codex_runtime import codex_mcp_context_args
+
+        monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", 't_"weird"\\path')
+        agent = SimpleNamespace(enabled_toolsets=None, disabled_toolsets=None)
+        args = codex_mcp_context_args(agent)
+        # json.dumps escapes quotes/backslashes into a valid TOML basic string
+        assert 'mcp_servers.hermes-tools.env.HERMES_KANBAN_TASK="t_\\"weird\\"\\\\path"' in args
+
+    def test_empty_when_nothing_to_forward(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from agent.codex_runtime import codex_mcp_context_args
+
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
+        agent = SimpleNamespace(enabled_toolsets=None, disabled_toolsets=None)
+        assert codex_mcp_context_args(agent) == []
+
+
+class TestRunCodexAppServerTurnWiresContext:
+    """run_codex_app_server_turn passes the built `-c` overrides to the
+    codex client factory via the session's client_factory injection seam."""
+
+    def test_client_factory_receives_context_extra_args(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import agent.codex_runtime as cr
+        import agent.transports.codex_app_server_session as cas_session
+
+        captured = {}
+
+        class FakeSession:
+            def __init__(self, **kwargs):
+                captured["kwargs"] = kwargs
+
+            def run_turn(self, **kwargs):
+                raise RuntimeError("boom")
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(
+            cas_session, "CodexAppServerSession", FakeSession
+        )
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
+
+        agent = SimpleNamespace(
+            enabled_toolsets=["web", "kanban"],
+            disabled_toolsets=None,
+            session_cwd="/tmp/codex-test",
+            event_callback=None,
+            tool_progress_callback=None,
+            tool_complete_callback=None,
+            show_commentary=False,
+        )
+        result = cr.run_codex_app_server_turn(
+            agent,
+            user_message="hi",
+            original_user_message="hi",
+            messages=[],
+            effective_task_id="t_test",
+        )
+        # The turn failed (FakeSession raises) but the wiring happened first.
+        assert result.get("completed") is False
+
+        factory = captured["kwargs"].get("client_factory")
+        assert factory is not None
+        assert factory.func.__name__ == "CodexAppServerClient"
+        extra_args = factory.keywords.get("extra_args")
+        assert (
+            'mcp_servers.hermes-tools.env.HERMES_EFFECTIVE_TOOLSETS="web,kanban"'
+            in extra_args
+        )

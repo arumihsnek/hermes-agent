@@ -41,6 +41,133 @@ def test_kanban_tools_hidden_without_env_var(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Effective toolset context (codex hermes-tools callback)
+#
+# The parent turn authorizes toolsets per platform
+# (platform_toolsets.<platform> → AIAgent.enabled_toolsets). The codex
+# runtime forwards that list to the hermes-tools MCP callback subprocess
+# via HERMES_EFFECTIVE_TOOLSETS; the gates must honor it (orchestrator
+# surface) while preserving the worker / delegated-child distinctions and
+# failing closed when the context is absent.
+# ---------------------------------------------------------------------------
+
+_PLATFORM_ONLY_KANBAN_CONFIG = (
+    "model:\n  default: gpt-4o-mini\n"
+    "platform_toolsets:\n"
+    "  cli:\n    - hermes-cli\n    - kanban\n"
+)
+
+
+def _isolated_home(monkeypatch, tmp_path, config_yaml=_PLATFORM_ONLY_KANBAN_CONFIG):
+    """Point HERMES_HOME at an isolated config that enables kanban ONLY via
+    platform_toolsets.cli (no top-level toolsets)."""
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
+    monkeypatch.delenv("HERMES_EFFECTIVE_TOOLSETS", raising=False)
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (home / "config.yaml").write_text(config_yaml)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    from tools.registry import invalidate_check_fn_cache
+
+    invalidate_check_fn_cache()
+
+
+def test_orchestrator_gate_honors_effective_toolset_context(monkeypatch, tmp_path):
+    """A profile that enables kanban via platform_toolsets.cli (not top-level
+    toolsets) gets the kanban surface once the parent's effective toolsets
+    are forwarded — the codex callback seam."""
+    _isolated_home(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_EFFECTIVE_TOOLSETS", "web,kanban,skills")
+
+    from tools.kanban_tools import (
+        _check_kanban_mode,
+        _check_kanban_orchestrator_mode,
+        _profile_has_kanban_toolset,
+    )
+
+    assert _profile_has_kanban_toolset() is True
+    assert _check_kanban_mode() is True
+    assert _check_kanban_orchestrator_mode() is True
+
+
+def test_gate_fails_closed_without_effective_context(monkeypatch, tmp_path):
+    """Same platform-only config but no forwarded context: kanban stays
+    hidden (fail closed) — an unprovisioned callback never gains kanban."""
+    _isolated_home(monkeypatch, tmp_path)
+
+    from tools.kanban_tools import (
+        _check_kanban_mode,
+        _check_kanban_orchestrator_mode,
+        _profile_has_kanban_toolset,
+    )
+
+    assert _profile_has_kanban_toolset() is False
+    assert _check_kanban_mode() is False
+    assert _check_kanban_orchestrator_mode() is False
+
+
+def test_worker_gate_denies_orchestrator_despite_effective_context(
+    monkeypatch, tmp_path
+):
+    """A task-scoped worker whose effective toolsets include kanban keeps
+    lifecycle tools but must NOT gain orchestrator-only tools."""
+    _isolated_home(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_EFFECTIVE_TOOLSETS", "web,kanban,skills")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
+
+    from tools.kanban_tools import (
+        _check_kanban_mode,
+        _check_kanban_orchestrator_mode,
+    )
+
+    assert _check_kanban_mode() is True
+    assert _check_kanban_orchestrator_mode() is False
+
+
+def test_delegated_child_gate_denies_kanban_despite_effective_context(
+    monkeypatch, tmp_path
+):
+    """delegate_task lineage (HERMES_DELEGATED_CHILD_CONTEXT marker, as
+    re-asserted by the codex runtime for the MCP callback subprocess) denies
+    ALL kanban tools even with the parent's effective context."""
+    _isolated_home(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_EFFECTIVE_TOOLSETS", "web,kanban,skills")
+    monkeypatch.setenv("HERMES_DELEGATED_CHILD_CONTEXT", "1")
+
+    from tools.kanban_tools import (
+        _check_kanban_mode,
+        _check_kanban_orchestrator_mode,
+    )
+
+    assert _check_kanban_mode() is False
+    assert _check_kanban_orchestrator_mode() is False
+
+
+def test_top_level_toolsets_still_enable_orchestrator(monkeypatch, tmp_path):
+    """Regression: orchestrator profiles that enable kanban via top-level
+    toolsets keep working without any forwarded context."""
+    _isolated_home(
+        monkeypatch,
+        tmp_path,
+        config_yaml=(
+            "model:\n  default: gpt-4o-mini\n"
+            "toolsets:\n    - hermes-cli\n    - kanban\n"
+        ),
+    )
+
+    from tools.kanban_tools import (
+        _check_kanban_mode,
+        _check_kanban_orchestrator_mode,
+    )
+
+    assert _check_kanban_mode() is True
+    assert _check_kanban_orchestrator_mode() is True
+
+
+# ---------------------------------------------------------------------------
 # Handler happy paths
 # ---------------------------------------------------------------------------
 

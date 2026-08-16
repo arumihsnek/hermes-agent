@@ -57,16 +57,37 @@ def _profile_has_kanban_toolset() -> bool:
         from hermes_cli.config import load_config
         cfg = load_config()
         toolsets = cfg.get("toolsets", [])
-        return "kanban" in toolsets
+        if "kanban" in toolsets:
+            return True
+        # The parent Hermes turn authorizes toolsets per platform
+        # (platform_toolsets.<platform> resolved into
+        # AIAgent.enabled_toolsets by the CLI/gateway). Codex's
+        # hermes-tools MCP callback subprocess cannot inherit that
+        # per-session list through codex's env filter, so the codex
+        # runtime forwards it explicitly via HERMES_EFFECTIVE_TOOLSETS.
+        # Honor it so the callback surface matches the parent turn's
+        # authorization; fail closed (return False) when the context is
+        # absent so an unprovisioned callback never gains kanban.
+        effective = os.environ.get("HERMES_EFFECTIVE_TOOLSETS", "")
+        if effective:
+            return "kanban" in [
+                t.strip() for t in effective.split(",") if t.strip()
+            ]
+        return False
     except Exception:
         return False
 
 
 def _is_delegated_child_context() -> bool:
     try:
-        from agent.delegation_context import is_delegated_child_context
+        from agent.delegation_context import is_delegated_child_process_context
 
-        return is_delegated_child_context()
+        # Process-context form: the ContextVar used in-process AND the
+        # HERMES_DELEGATED_CHILD_CONTEXT env marker that survives a
+        # subprocess boundary. The hermes-tools MCP callback (spawned by
+        # the codex app-server) loses the in-process ContextVar, so it
+        # must fail closed on the marker the codex runtime re-asserts.
+        return is_delegated_child_process_context()
     except Exception:
         return False
 
