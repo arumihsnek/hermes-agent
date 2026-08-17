@@ -245,6 +245,99 @@ class TestSessionKeyContext:
             approval_module.reset_current_session_key(token)
 
 
+class TestKanbanHeadlessApproval:
+    def _configure(self, monkeypatch, *, cron_mode="deny"):
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t-headless-approval")
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+        monkeypatch.setenv("HERMES_EXEC_ASK", "1")
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+        monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+        monkeypatch.setattr(
+            approval_module,
+            "_get_approval_config",
+            lambda: {"mode": "manual", "cron_mode": cron_mode, "timeout": 300},
+        )
+        monkeypatch.setattr(
+            approval_module,
+            "_get_cron_approval_mode",
+            lambda: "approve" if cron_mode == "approve" else "deny",
+        )
+        approval_module._gateway_notify_cbs.pop("default", None)
+        approval_module._permanent_approved.clear()
+        approval_module._session_approved.pop("default", None)
+
+    def test_headless_worker_blocks_without_waiting_for_cli_callback(self, monkeypatch):
+        self._configure(monkeypatch)
+        callback_calls = []
+
+        def callback(*args, **kwargs):
+            callback_calls.append((args, kwargs))
+            raise AssertionError("headless kanban approval must not invoke CLI callback")
+
+        result = approval_module.check_all_command_guards(
+            "rm -rf /tmp/hermes-kanban-approval-probe",
+            "local",
+            approval_callback=callback,
+        )
+
+        assert result["approved"] is False
+        assert "no human" in result["message"].lower()
+        assert "cron_mode: approve" in result["message"]
+        assert callback_calls == []
+
+    def test_headless_worker_consumes_cron_approve_policy(self, monkeypatch):
+        self._configure(monkeypatch, cron_mode="approve")
+        callback = lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("policy approval must not invoke CLI callback")
+        )
+
+        result = approval_module.check_all_command_guards(
+            "rm -rf /tmp/hermes-kanban-approval-probe",
+            "local",
+            approval_callback=callback,
+        )
+
+        assert result["approved"] is True
+
+    def test_permanent_allowlist_still_short_circuits_headless_policy(self, monkeypatch):
+        self._configure(monkeypatch)
+        command = "rm -rf /tmp/hermes-kanban-approval-probe"
+        _, pattern_key, _ = detect_dangerous_command(command)
+        approval_module.approve_permanent(pattern_key)
+
+        result = approval_module.check_all_command_guards(command, "local")
+
+        assert result["approved"] is True
+
+    def test_without_kanban_marker_interactive_callback_is_unchanged(self, monkeypatch):
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+        monkeypatch.setenv("HERMES_EXEC_ASK", "1")
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+        monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+        monkeypatch.setattr(
+            approval_module,
+            "_get_approval_config",
+            lambda: {"mode": "manual", "timeout": 300},
+        )
+        approval_module._permanent_approved.clear()
+        approval_module._session_approved.pop("default", None)
+        callback_calls = []
+
+        def callback(*args, **kwargs):
+            callback_calls.append((args, kwargs))
+            return "once"
+
+        result = approval_module.check_all_command_guards(
+            "rm -rf /tmp/hermes-kanban-approval-probe",
+            "local",
+            approval_callback=callback,
+        )
+
+        assert result["approved"] is True
+        assert len(callback_calls) == 1
+
+
 class TestRmFalsePositiveFix:
     """Regression tests: filenames starting with 'r' must NOT trigger recursive delete."""
 

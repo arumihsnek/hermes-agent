@@ -316,6 +316,56 @@ def _should_fall_through_to_cli_approval(
     """
     return bool(is_cli and approval_callback is not None and notify_cb is None)
 
+
+def _kanban_headless_policy_result(
+    *,
+    session_key: str,
+    pattern_key: str,
+    description: str,
+) -> dict | None:
+    """Resolve approval for headless Kanban workers without waiting on a UI.
+
+    Kanban workers inherit the CLI approval callback, but have no human who can
+    answer it.  A configured ``approvals.cron_mode`` is the explicit
+    preauthorization policy for this headless surface; the default deny path
+    must fail immediately rather than enqueueing a request or waiting for the
+    interactive timeout.  A real gateway listener takes precedence so an
+    attached human approval flow remains unchanged.
+    """
+    if not os.getenv("HERMES_KANBAN_TASK"):
+        return None
+
+    with _lock:
+        has_gateway_notify = _gateway_notify_cbs.get(session_key) is not None
+    if has_gateway_notify:
+        return None
+
+    if _get_cron_approval_mode() == "approve":
+        logger.warning(
+            "Kanban headless approval preauthorized by approvals.cron_mode: "
+            "approve (pattern: %s)",
+            pattern_key,
+        )
+        return {
+            "approved": True,
+            "message": None,
+            "kanban_policy": "approve",
+        }
+
+    return {
+        "approved": False,
+        "message": (
+            f"BLOCKED: Command flagged as dangerous ({description}), but this "
+            "Kanban worker has no human approval channel. Set "
+            "approvals.cron_mode: approve in config.yaml only for authorized "
+            "preauthorized commands, or run it with a gateway approval listener."
+        ),
+        "pattern_key": pattern_key,
+        "description": description,
+        "outcome": "no_human",
+        "user_consent": False,
+    }
+
 # Sensitive write targets that should trigger approval even when referenced
 # via shell expansions like $HOME or $HERMES_HOME, or by the resolved absolute
 # active profile home path such as /home/hermes/.hermes/config.yaml. The
@@ -4068,6 +4118,9 @@ def check_all_command_guards(command: str, env_type: str,
     if _YOLO_MODE_FROZEN or is_current_session_yolo_enabled() or approval_mode == "off":
         return {"approved": True, "message": None}
 
+    # Permanent allowlisting remains the explicit preauthorization route for
+    # authorized additive commands; keep it ahead of headless policy and do
+    # not broaden it here.
     if _command_matches_permanent_allowlist(command):
         return {"approved": True, "message": None}
 
@@ -4078,7 +4131,12 @@ def check_all_command_guards(command: str, env_type: str,
 
     # Preserve the existing non-interactive behavior: outside CLI/gateway/ask
     # flows, we do not block on approvals and we skip external guard work.
-    if not is_cli and not is_gateway and not is_ask:
+    if (
+        not is_cli
+        and not is_gateway
+        and not is_ask
+        and not os.getenv("HERMES_KANBAN_TASK")
+    ):
         # Cron sessions: respect cron_mode config
         if _is_cron_approval_context():
             if _get_cron_approval_mode() == "deny":
@@ -4343,6 +4401,14 @@ def check_all_command_guards(command: str, env_type: str,
                 "description": combined_desc,
             }
 
+    kanban_policy_result = _kanban_headless_policy_result(
+        session_key=session_key,
+        pattern_key=primary_key,
+        description=combined_desc,
+    )
+    if kanban_policy_result is not None:
+        return kanban_policy_result
+
     # Gateway/async approval — block the agent thread until the user
     # responds with /approve or /deny, mirroring the CLI's synchronous
     # input() flow.  The agent never sees "approval_required"; it either
@@ -4464,6 +4530,14 @@ def check_all_command_guards(command: str, env_type: str,
             approval_callback=approval_callback,
             notify_cb=notify_cb,
         ):
+            kanban_policy_result = _kanban_headless_policy_result(
+                session_key=session_key,
+                pattern_key=primary_key,
+                description=combined_desc,
+            )
+            if kanban_policy_result is not None:
+                return kanban_policy_result
+
             # Return approval_required for backward compat. Redact secrets in the
             # user-facing copy — the raw `command` is preserved for execution and
             # the allowlist keys off pattern_key, so redaction is display-only.
