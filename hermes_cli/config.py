@@ -2186,6 +2186,12 @@ def warn_deprecated_cwd_env_vars(config: Optional[Dict[str, Any]] = None) -> Non
     """
     messaging_cwd = os.environ.get("MESSAGING_CWD")
     terminal_cwd_env = os.environ.get("TERMINAL_CWD")
+    kanban_worker_workspace = os.environ.get("HERMES_KANBAN_WORKSPACE")
+    is_kanban_workspace_pin = bool(
+        os.environ.get("HERMES_KANBAN_TASK")
+        and kanban_worker_workspace
+        and terminal_cwd_env == kanban_worker_workspace
+    )
 
     if config is None:
         try:
@@ -2204,7 +2210,7 @@ def warn_deprecated_cwd_env_vars(config: Optional[Dict[str, Any]] = None) -> Non
             f"  \033[33m⚠\033[0m MESSAGING_CWD={messaging_cwd} found in .env — "
             f"this is deprecated."
         )
-    if terminal_cwd_env and not config_has_explicit_cwd:
+    if terminal_cwd_env and not config_has_explicit_cwd and not is_kanban_workspace_pin:
         # TERMINAL_CWD in env but not from config bridge — likely from .env
         lines.append(
             f"  \033[33m⚠\033[0m TERMINAL_CWD={terminal_cwd_env} found in .env — "

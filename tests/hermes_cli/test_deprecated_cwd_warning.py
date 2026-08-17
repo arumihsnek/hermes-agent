@@ -27,3 +27,16 @@ class TestDeprecatedCwdWarning:
         captured = capsys.readouterr()
         assert "MESSAGING_CWD" in captured.err
         assert "TERMINAL_CWD" in captured.err
+
+    def test_kanban_worker_workspace_pin_does_not_warn(self, monkeypatch, capsys):
+        workspace = "/worker/workspace"
+        monkeypatch.delenv("MESSAGING_CWD", raising=False)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
+        monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", workspace)
+        monkeypatch.setenv("TERMINAL_CWD", workspace)
+
+        from hermes_cli.config import warn_deprecated_cwd_env_vars
+        warn_deprecated_cwd_env_vars(config={})
+
+        captured = capsys.readouterr()
+        assert captured.err == ""
