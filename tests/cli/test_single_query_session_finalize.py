@@ -133,6 +133,55 @@ def test_human_single_query_main_finalizes_after_query(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize(
+    ("failure_reason", "expected_exit"),
+    [(None, 1), ("rate_limit", 75), ("billing", 75)],
+)
+def test_human_single_query_kanban_failure_uses_worker_exit_contract(
+    monkeypatch, failure_reason, expected_exit
+):
+    """The ordinary kanban ``chat -q`` path must not swallow failed turns."""
+    class _Console:
+        def print(self, *_args, **_kwargs):
+            pass
+
+    class FakeCLI:
+        def __init__(self, **_kwargs):
+            self.console = _Console()
+            self.session_id = "single-query-kanban-session"
+            self.agent = SimpleNamespace(
+                session_id=self.session_id,
+                platform="cli",
+            )
+
+        def _claim_active_session(self, surface, *, stderr=False):
+            return True
+
+        def _show_security_advisories(self):
+            pass
+
+        def chat(self, query, images=None):
+            return {
+                "failed": True,
+                "failure_reason": failure_reason,
+                "error": "simulated provider failure",
+            }
+
+        def _print_exit_summary(self, clear_screen=True):
+            pass
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test_exit_contract")
+    monkeypatch.delenv("HERMES_KANBAN_GOAL_MODE", raising=False)
+    monkeypatch.setattr(cli, "HermesCLI", FakeCLI)
+    monkeypatch.setattr(cli.atexit, "register", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cli, "_finalize_single_query", lambda _fake_cli: None)
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(query="hello", quiet=False, toolsets="terminal")
+
+    assert exc_info.value.code == expected_exit
+
+
 def test_quiet_single_query_main_finalizes_while_preserving_exit_code(monkeypatch):
     calls = []
 

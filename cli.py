@@ -15296,6 +15296,12 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
                 self.session_id = self.agent.session_id
                 self._pending_title = None
 
+            # Keep the machine-readable turn result available to the single-query
+            # CLI wrapper. ``chat()`` retains its string return contract for
+            # interactive callers, while kanban workers need the failure fields
+            # to choose an honest process exit code.
+            self._last_chat_result = result
+
             # Get the final response
             response = result.get("final_response", "") if result else ""
 
@@ -19650,8 +19656,32 @@ def main(
                 # Surface security advisories before the agent runs — short
                 # banner, doesn't depend on the welcome banner being shown.
                 cli._show_security_advisories()
-                cli.chat(query, images=single_query_images or None)
+                chat_result = cli.chat(query, images=single_query_images or None)
                 cli._print_exit_summary(clear_screen=False)
+                # ``chat()`` historically returns the rendered response string;
+                # use its retained result for the worker exit contract. Keeping
+                # the direct return as a first choice also makes this seam easy
+                # to exercise with a lightweight fake in regression tests.
+                if not isinstance(chat_result, dict):
+                    chat_result = getattr(cli, "_last_chat_result", None)
+                if os.environ.get("HERMES_KANBAN_TASK"):
+                    print(
+                        "⚠ No terminal kanban call was made — task will be retried.",
+                        file=sys.stderr,
+                    )
+                _exit_code = 0
+                if isinstance(chat_result, dict) and chat_result.get("failed"):
+                    _exit_code = 1
+                    if chat_result.get("failure_reason") in ("rate_limit", "billing"):
+                        try:
+                            from hermes_cli.kanban_db import (
+                                KANBAN_RATE_LIMIT_EXIT_CODE as _RL_CODE,
+                            )
+                            _exit_code = _RL_CODE
+                        except Exception:
+                            _exit_code = 1
+                if _exit_code:
+                    sys.exit(_exit_code)
         finally:
             _finalize_single_query(cli)
         return
