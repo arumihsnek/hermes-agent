@@ -182,6 +182,17 @@ body and hoping it finds them.
 - **Download / remove** — the drawer lists each attachment with a download
   link and a remove (×) control. Removing an attachment deletes both the
   metadata row and the on-disk file.
+- **Completion artifacts** — `kanban_complete(artifacts=[...])` accepts only
+  existing regular files in the managed worker workspace or that task's
+  attachment directory. Paths are expanded and resolved before validation;
+  out-of-tree or missing paths reject completion with an actionable error.
+  Workspace files are copied and registered before scratch cleanup, while
+  files already attached (including terminal-written files reconciled during
+  completion) are registered once. Identical content is deduplicated and
+  filename collisions use the shared `name (1).ext` convention.
+- **Inline uploads** — `kanban_attach` ignores line whitespace in base64
+  payloads but still requires valid alphabet and padding. Invalid input reports
+  the exact-padded base64 contract.
 
 :::note Remote terminal backends
 Attachment paths resolve directly on the **local** terminal backend, which

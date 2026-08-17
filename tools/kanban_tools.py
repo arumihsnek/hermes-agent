@@ -57,16 +57,37 @@ def _profile_has_kanban_toolset() -> bool:
         from hermes_cli.config import load_config
         cfg = load_config()
         toolsets = cfg.get("toolsets", [])
-        return "kanban" in toolsets
+        if "kanban" in toolsets:
+            return True
+        # The parent Hermes turn authorizes toolsets per platform
+        # (platform_toolsets.<platform> resolved into
+        # AIAgent.enabled_toolsets by the CLI/gateway). Codex's
+        # hermes-tools MCP callback subprocess cannot inherit that
+        # per-session list through codex's env filter, so the codex
+        # runtime forwards it explicitly via HERMES_EFFECTIVE_TOOLSETS.
+        # Honor it so the callback surface matches the parent turn's
+        # authorization; fail closed (return False) when the context is
+        # absent so an unprovisioned callback never gains kanban.
+        effective = os.environ.get("HERMES_EFFECTIVE_TOOLSETS", "")
+        if effective:
+            return "kanban" in [
+                t.strip() for t in effective.split(",") if t.strip()
+            ]
+        return False
     except Exception:
         return False
 
 
 def _is_delegated_child_context() -> bool:
     try:
-        from agent.delegation_context import is_delegated_child_context
+        from agent.delegation_context import is_delegated_child_process_context
 
-        return is_delegated_child_context()
+        # Process-context form: the ContextVar used in-process AND the
+        # HERMES_DELEGATED_CHILD_CONTEXT env marker that survives a
+        # subprocess boundary. The hermes-tools MCP callback (spawned by
+        # the codex app-server) loses the in-process ContextVar, so it
+        # must fail closed on the marker the codex runtime re-asserts.
+        return is_delegated_child_process_context()
     except Exception:
         return False
 
@@ -1145,9 +1166,16 @@ def _handle_attach(args: dict, **kw) -> str:
     import base64
     import binascii
     try:
-        data = base64.b64decode(str(content_b64), validate=True)
+        # Models and terminals commonly wrap long payloads. Whitespace is not
+        # part of base64 content, so accept it while retaining strict alphabet
+        # and padding validation for all other malformed input.
+        normalized_b64 = "".join(str(content_b64).split())
+        data = base64.b64decode(normalized_b64, validate=True)
     except (binascii.Error, ValueError) as e:
-        return tool_error(f"content_base64 is not valid base64: {e}")
+        return tool_error(
+            "content_base64 is not valid base64; provide exactly-padded base64 "
+            f"(whitespace is ignored): {e}"
+        )
     content_type = args.get("content_type")
     board = args.get("board")
     try:

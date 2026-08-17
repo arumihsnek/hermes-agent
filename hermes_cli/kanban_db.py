@@ -5635,9 +5635,30 @@ def _persist_scratch_completion_artifacts(
         return
 
     attachment_dir = task_attachments_dir(task_id, board=board)
+    attachment_dir_resolved = attachment_dir.resolve()
+    # Repair terminal-written files before processing declarations so the DB
+    # remains the source of truth for listings.
+    _reconcile_task_attachment_dir(conn, task_id, attachment_dir)
+    existing_rows = list_attachments(conn, task_id)
+
+    def _same_content(path: Path) -> Optional[str]:
+        try:
+            digest = hashlib.sha256(path.read_bytes()).digest()
+        except OSError:
+            return None
+        candidates = [Path(row.stored_path) for row in existing_rows]
+        candidates.extend(used_destinations)
+        for candidate in candidates:
+            try:
+                if candidate.is_file() and hashlib.sha256(candidate.read_bytes()).digest() == digest:
+                    return str(candidate.resolve())
+            except OSError:
+                continue
+        return None
+
     persisted: list[str] = []
+    staged_paths: list[str] = []
     used_destinations: set[Path] = set()
-    changed = False
 
     def _discard_copies() -> None:
         for copied in used_destinations:
@@ -5657,19 +5678,40 @@ def _persist_scratch_completion_artifacts(
         src = Path(artifact).expanduser()
         try:
             resolved_src = src.resolve()
-        except OSError:
-            persisted.append(artifact)
-            continue
+        except OSError as exc:
+            raise ArtifactPreservationError(
+                f"could not resolve declared artifact {artifact}: {exc}"
+            ) from exc
 
-        if not resolved_src.is_relative_to(workspace_root):
-            persisted.append(artifact)
-            continue
+        in_workspace = resolved_src.is_relative_to(workspace_root)
+        in_attachments = resolved_src.is_relative_to(attachment_dir_resolved)
+        if not in_workspace and not in_attachments:
+            raise ArtifactPreservationError(
+                "declared artifact must be inside the managed worker workspace "
+                f"or task attachment directory: {artifact} (resolved to {resolved_src})"
+            )
 
-        if not src.is_file():
+        if not resolved_src.is_file():
             _discard_copies()
             raise ArtifactPreservationError(
                 f"declared scratch artifact is unavailable or not a regular file: {artifact}"
             )
+
+        duplicate = _same_content(resolved_src)
+        if duplicate:
+            persisted.append(duplicate)
+            continue
+
+        if in_attachments:
+            safe_name = _safe_attachment_name(resolved_src.name)
+            _insert_completion_attachment(
+                conn, task_id, filename=safe_name,
+                stored_path=str(resolved_src), size=resolved_src.stat().st_size,
+                created_at=int(time.time()),
+            )
+            existing_rows = list_attachments(conn, task_id)
+            persisted.append(str(resolved_src))
+            continue
 
         size = resolved_src.stat().st_size
         if size > KANBAN_ATTACHMENT_MAX_BYTES:
@@ -5707,13 +5749,11 @@ def _persist_scratch_completion_artifacts(
 
         used_destinations.add(dest)
         persisted.append(str(dest.resolve()))
-        changed = True
+        staged_paths.append(str(dest.resolve()))
 
-    if changed:
+    if raw_artifacts:
         metadata["artifacts"] = persisted
-        metadata["_staged_artifacts"] = [
-            path for path in persisted if path.startswith(str(attachment_dir.resolve()))
-        ]
+        metadata["_staged_artifacts"] = staged_paths
 
 
 def _insert_completion_attachment(
@@ -5740,18 +5780,55 @@ def _insert_completion_attachment(
     )
 
 
+def _reconcile_task_attachment_dir(
+    conn: sqlite3.Connection, task_id: str, attachment_dir: Path,
+) -> None:
+    """Register regular files written directly into a task attachment dir."""
+    if not attachment_dir.is_dir():
+        return
+    registered = {
+        str(Path(row.stored_path).resolve())
+        for row in list_attachments(conn, task_id)
+    }
+    try:
+        entries = sorted(attachment_dir.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        raise ArtifactPreservationError(
+            f"could not reconcile task attachment directory {attachment_dir}: {exc}"
+        ) from exc
+    root = attachment_dir.resolve()
+    for path in entries:
+        try:
+            resolved = path.resolve()
+            if not path.is_file() or resolved.parent != root:
+                continue
+            if str(resolved) in registered:
+                continue
+            _insert_completion_attachment(
+                conn, task_id,
+                filename=_safe_attachment_name(path.name),
+                stored_path=str(resolved),
+                size=resolved.stat().st_size,
+                created_at=int(time.time()),
+            )
+            registered.add(str(resolved))
+        except OSError as exc:
+            raise ArtifactPreservationError(
+                f"could not reconcile task attachment {path}: {exc}"
+            ) from exc
+
+
 def _unique_attachment_path(directory: Path, filename: str, used: set[Path]) -> Path:
-    """Return a non-conflicting path under ``directory`` for ``filename``."""
-    safe_name = Path(filename).name or "artifact"
+    """Return a non-conflicting path using the shared ``foo (1).ext`` scheme."""
+    safe_name = _safe_attachment_name(filename)
     candidate = directory / safe_name
     if candidate not in used and not candidate.exists():
         return candidate
 
-    stem = Path(safe_name).stem or "artifact"
-    suffix = Path(safe_name).suffix
+    stem, dot, ext = safe_name.partition(".")
     idx = 1
     while True:
-        candidate = directory / f"{stem}_{idx}{suffix}"
+        candidate = directory / f"{stem} ({idx}){dot}{ext}"
         if candidate not in used and not candidate.exists():
             return candidate
         idx += 1
