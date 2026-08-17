@@ -7361,7 +7361,7 @@ class TelegramAdapter(BasePlatformAdapter):
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", task_id):
                 await query.answer(text="Invalid canary task.")
                 return
-            if choice not in ("recibido", "cancelar"):
+            if choice not in ("recibido", "cancelar", "pass", "block"):
                 await query.answer(text="Invalid canary choice.")
                 return
 
@@ -7379,6 +7379,8 @@ class TelegramAdapter(BasePlatformAdapter):
             label_map = {
                 "recibido": "✅ Recibido",
                 "cancelar": "❌ Cancelar prueba",
+                "pass": "✅ Pasar gate",
+                "block": "❌ Mantener bloqueado",
             }
             label = label_map[choice]
             user_display = getattr(query.from_user, "first_name", "User")
