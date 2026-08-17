@@ -122,7 +122,9 @@ VALID_INITIAL_STATUSES = {"running", "blocked"}
 # ``BLOCK_RECURRENCE_LIMIT``) escalates them to ``triage`` if a cron keeps
 # unblocking them only to have the worker re-block for the same reason.
 # ``None`` = legacy/un-typed block (treated as a generic human blocker).
-VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
+VALID_BLOCK_KINDS = {
+    "dependency", "needs_input", "capability", "transient", "invalid_skill_flags",
+}
 
 # After a task has been blocked, unblocked, and re-blocked this many times for
 # the same (truly-blocked) reason, the unblock-loop breaker stops trusting the
@@ -8721,7 +8723,29 @@ def _protocol_violation_streak(conn: sqlite3.Connection, task_id: str) -> int:
     return streak
 
 
-def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
+def _worker_log_error_excerpt(
+    task_id: str, *, board: Optional[str] = None, max_lines: int = 8
+) -> str:
+    """Return a bounded error excerpt from a worker's board log."""
+    try:
+        path = worker_logs_dir(board=board) / f"{task_id}.log"
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - 64 * 1024))
+            text = stream.read().decode("utf-8", errors="replace")
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        marked = [
+            line for line in lines
+            if re.search(r"error|exception|traceback|fatal|failed", line, re.I)
+        ]
+        return "\n".join((marked or lines)[:max_lines])
+    except (OSError, UnicodeError):
+        return ""
+
+
+def detect_crashed_workers(
+    conn: sqlite3.Connection, *, board: Optional[str] = None
+) -> list[str]:
     """Reclaim ``running`` tasks whose worker PID is no longer alive.
 
     Appends a ``crashed`` event and restores the task's source phase.
@@ -8848,6 +8872,11 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                 if code is not None and kind != "unknown":
                     event_payload["exit_kind"] = kind
                     event_payload["exit_code"] = code
+                if kind in {"nonzero_exit", "signaled"}:
+                    log_excerpt = _worker_log_error_excerpt(row["id"], board=board)
+                    if log_excerpt:
+                        error_text += "\nworker log error excerpt:\n" + log_excerpt
+                        event_payload["worker_log_error_excerpt"] = log_excerpt
 
             retry_status = _retry_status_for_run(conn, row["id"])
             event_payload["retry_status"] = retry_status
@@ -9409,6 +9438,59 @@ def check_respawn_guard(
     return None
 
 
+def _missing_task_skills(task: Task) -> list[str]:
+    """Return explicit task skills unavailable to the assigned profile.
+
+    Use the same ``_load_skill_payload`` resolver as worker startup, but with
+    the assignee's profile home temporarily active.  Resolver failures are
+    fail-open here: a dispatcher must not falsely block a valid task merely
+    because an optional skill inspection/import failed.
+    """
+    requested = [str(skill).strip() for skill in (task.skills or []) if str(skill).strip()]
+    if not requested or not task.assignee:
+        return []
+    try:
+        from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from agent.skill_commands import _load_skill_payload
+
+        profile = normalize_profile_name(task.assignee)
+        profile_home = resolve_profile_env(profile)
+        token = set_hermes_home_override(profile_home)
+        try:
+            return [
+                skill for skill in requested
+                if _load_skill_payload(skill, task_id=task.id) is None
+            ]
+        finally:
+            reset_hermes_home_override(token)
+    except Exception as exc:
+        _log.debug("kanban skill preflight skipped for %s: %s", task.id, exc)
+        return []
+
+
+def _record_invalid_skill_flags(
+    conn: sqlite3.Connection, task: Task, missing: list[str]
+) -> bool:
+    """Block a task whose every explicit skill is unavailable."""
+    reason = "invalid skill flags: missing skills: " + ", ".join(missing)
+    blocked = block_task(
+        conn,
+        task.id,
+        reason=reason,
+        kind="invalid_skill_flags",
+    )
+    if blocked:
+        with write_txn(conn):
+            _append_event(
+                conn,
+                task.id,
+                "invalid_skill_flags",
+                {"missing_skills": list(missing), "assignee": task.assignee},
+            )
+    return blocked
+
+
 def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
     """Return True iff there is at least one ready+assigned+unclaimed task
     whose assignee maps to a real Hermes profile.
@@ -9621,7 +9703,7 @@ def _dispatch_once_locked(
     result.stale = detect_stale_running(
         conn, stale_timeout_seconds=stale_timeout_seconds,
     )
-    result.crashed = detect_crashed_workers(conn)
+    result.crashed = detect_crashed_workers(conn, board=board)
     # detect_crashed_workers stashes protocol-violation auto-blocks on
     # itself so the public list-return stays stable. Pull them into the
     # DispatchResult here so telemetry / tests see the trip.
@@ -9776,6 +9858,33 @@ def _dispatch_once_locked(
             # of human-pulled work.
             result.skipped_nonspawnable.append(row["id"])
             continue
+        # Preflight explicit task skills before claiming/spawning.  An entirely
+        # invalid declaration is operator-actionable and must never create a
+        # worker that can only fail during CLI startup.  Mixed declarations keep
+        # the historical warn-and-spawn behavior so valid skills still run.
+        if not dry_run:
+            task_for_preflight = get_task(conn, row["id"])
+            missing_skills = (
+                _missing_task_skills(task_for_preflight)
+                if task_for_preflight is not None
+                else []
+            )
+            if task_for_preflight is not None and missing_skills:
+                requested_skills = [
+                    str(skill).strip()
+                    for skill in (task_for_preflight.skills or [])
+                    if str(skill).strip()
+                ]
+                if requested_skills and len(missing_skills) == len(requested_skills):
+                    _record_invalid_skill_flags(conn, task_for_preflight, missing_skills)
+                    continue
+                with write_txn(conn):
+                    _append_event(
+                        conn,
+                        row["id"],
+                        "invalid_skill_flags_warning",
+                        {"missing_skills": missing_skills, "assignee": row_assignee},
+                    )
         # Per-profile concurrency cap (#21582): even if there's global
         # headroom, refuse to spawn for an assignee that's already at
         # its in-flight cap. Prevents one profile's local model / API
@@ -9924,6 +10033,29 @@ def _dispatch_once_locked(
         if profile_exists is not None and not profile_exists(row["assignee"]):
             result.skipped_nonspawnable.append(row["id"])
             continue
+        if not dry_run:
+            task_for_preflight = get_task(conn, row["id"])
+            missing_skills = (
+                _missing_task_skills(task_for_preflight)
+                if task_for_preflight is not None
+                else []
+            )
+            if task_for_preflight is not None and missing_skills:
+                requested_skills = [
+                    str(skill).strip()
+                    for skill in (task_for_preflight.skills or [])
+                    if str(skill).strip()
+                ]
+                if requested_skills and len(missing_skills) == len(requested_skills):
+                    _record_invalid_skill_flags(conn, task_for_preflight, missing_skills)
+                    continue
+                with write_txn(conn):
+                    _append_event(
+                        conn,
+                        row["id"],
+                        "invalid_skill_flags_warning",
+                        {"missing_skills": missing_skills, "assignee": row["assignee"]},
+                    )
         if _per_profile_cap is not None:
             current = _per_profile_running.get(row["assignee"], 0)
             if current >= _per_profile_cap:

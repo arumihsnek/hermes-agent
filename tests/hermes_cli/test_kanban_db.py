@@ -39,6 +39,96 @@ def _init_git_repo(repo: Path) -> None:
     subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True, text=True)
 
 
+def test_dispatch_blocks_all_missing_task_skills_without_spawning(
+    kanban_home, monkeypatch
+):
+    tid = kb.create_task(
+        kb.connect(), title="bad skills", assignee="worker", skills=["ghost-a", "ghost-b"]
+    )
+    conn = kb.connect()
+    try:
+        monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: True)
+        monkeypatch.setattr(
+            kb,
+            "_missing_task_skills",
+            lambda _task: ["ghost-a", "ghost-b"],
+        )
+        spawned = []
+        result = kb.dispatch_once(
+            conn, spawn_fn=lambda *args, **kwargs: spawned.append(args) or 123
+        )
+        task = kb.get_task(conn, tid)
+        assert spawned == []
+        assert result.spawned == []
+        assert result.auto_blocked == []
+        assert task.status == "blocked"
+        assert task.block_kind == "invalid_skill_flags"
+        event = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        assert "ghost-a" in event["payload"]
+        assert "ghost-b" in event["payload"]
+    finally:
+        conn.close()
+
+
+def test_dispatch_warns_on_partial_missing_task_skills_and_spawns(
+    kanban_home, monkeypatch
+):
+    conn = kb.connect()
+    try:
+        monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: True)
+        tid = kb.create_task(conn, title="partial skills", assignee="worker", skills=["ok", "ghost"])
+        monkeypatch.setattr(kb, "_missing_task_skills", lambda _task: ["ghost"])
+        spawned = []
+        result = kb.dispatch_once(
+            conn, spawn_fn=lambda *args, **kwargs: spawned.append(args) or 123
+        )
+        assert result.spawned and result.spawned[0][0] == tid
+        assert spawned
+        warning = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='invalid_skill_flags_warning'",
+            (tid,),
+        ).fetchone()
+        assert warning is not None
+        assert "ghost" in warning["payload"]
+    finally:
+        conn.close()
+
+
+def test_crash_run_and_event_include_worker_log_error(kanban_home, monkeypatch):
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="crash", assignee="worker")
+        assert kb.claim_task(conn, tid, claimer=f"{kb._claimer_id().split(':', 1)[0]}:test")
+        pid = 99123
+        conn.execute(
+            "UPDATE tasks SET worker_pid=?, started_at=? WHERE id=?",
+            (pid, int(time.time()) - 120, tid),
+        )
+        conn.commit()
+        kb.worker_logs_dir().mkdir(parents=True, exist_ok=True)
+        (kb.worker_logs_dir() / f"{tid}.log").write_text(
+            "normal startup\nERROR real worker failure\nTraceback: details\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
+        monkeypatch.setattr(kb, "_classify_worker_exit", lambda _pid: ("nonzero_exit", 7))
+        assert kb.detect_crashed_workers(conn) == [tid]
+        run = conn.execute(
+            "SELECT error FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (tid,)
+        ).fetchone()
+        event = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='crashed' ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        assert "ERROR real worker failure" in run["error"]
+        assert "ERROR real worker failure" in event["payload"]
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
 # Schema / init
 # ---------------------------------------------------------------------------
