@@ -7351,6 +7351,74 @@ class TelegramAdapter(BasePlatformAdapter):
                     )
             return
 
+        # --- Kanban human-gate canary callbacks (canary:<task_id>:<choice>) ---
+        if data.startswith("canary:"):
+            parts = data.split(":", 2)
+            if len(parts) != 3:
+                await query.answer(text="Invalid canary data.")
+                return
+            task_id, choice = parts[1], parts[2]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", task_id):
+                await query.answer(text="Invalid canary task.")
+                return
+            if choice not in ("recibido", "cancelar"):
+                await query.answer(text="Invalid canary choice.")
+                return
+
+            caller_id = str(getattr(query.from_user, "id", ""))
+            if not self._is_callback_user_authorized(
+                caller_id,
+                chat_id=query_chat_id,
+                chat_type=str(query_chat_type) if query_chat_type is not None else None,
+                thread_id=str(query_thread_id) if query_thread_id is not None else None,
+                user_name=query_user_name,
+            ):
+                await query.answer(text="⛔ You are not authorized to answer this canary.")
+                return
+
+            label_map = {
+                "recibido": "✅ Recibido",
+                "cancelar": "❌ Cancelar prueba",
+            }
+            label = label_map[choice]
+            user_display = getattr(query.from_user, "first_name", "User")
+
+            await query.answer(text=label)
+            try:
+                await query.edit_message_text(
+                    text=self.format_message(f"{label} — registrado por {user_display}"),
+                    parse_mode=ParseMode.MARKDOWN_V2,
+                    reply_markup=None,
+                )
+            except Exception:
+                pass  # non-fatal if edit fails
+
+            # Persist the correlated human response for the kanban worker.
+            try:
+                from hermes_constants import get_hermes_home
+                out_dir = _Path(get_hermes_home()) / "kanban" / "human_gates"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                evidence = {
+                    "task_id": task_id,
+                    "choice": choice,
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "epoch": time.time(),
+                    "chat_id": str(query_chat_id) if query_chat_id is not None else None,
+                    "user_id": caller_id or None,
+                    "user_name": user_display,
+                }
+                target = out_dir / f"{task_id}.json"
+                tmp = target.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(target)
+                logger.info(
+                    "Telegram canary answered '%s' for task %s by user %s",
+                    choice, task_id, user_display,
+                )
+            except Exception as exc:
+                logger.error("Failed to persist canary response from callback: %s", exc)
+            return
+
         # --- Update prompt callbacks ---
         if not data.startswith("update_prompt:"):
             return
