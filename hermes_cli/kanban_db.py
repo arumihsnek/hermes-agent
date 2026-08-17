@@ -5262,6 +5262,8 @@ _TASK_ID_PROSE_RE = re.compile(r"\bt_[a-f0-9]{8,}\b")
 def _scan_prose_for_phantom_ids(
     conn: sqlite3.Connection,
     text: str,
+    *,
+    cross_board_refs: Optional[dict[str, str]] = None,
 ) -> list[str]:
     """Regex-scan free-form text for ``t_<hex>`` references; return the
     ones that don't exist in ``tasks``.
@@ -5289,6 +5291,45 @@ def _scan_prose_for_phantom_ids(
         tuple(unique),
     ).fetchall()
     existing = {r["id"] for r in rows}
+    local_existing = set(existing)
+    # Completion prose may legitimately cite a task from another board.
+    # Keep the active connection as the fast path, then inspect the other
+    # board DBs read-only.  A failed probe is deliberately ignored: an
+    # inaccessible or corrupt board cannot prove that a reference resolves.
+    try:
+        board_db_paths = [kanban_home() / "kanban.db"]
+        board_db_paths.extend(
+            board_path / "kanban.db"
+            for board_path in sorted(boards_root().iterdir())
+            if board_path.is_dir()
+        )
+    except OSError:
+        board_db_paths = []
+    for board_db_path in board_db_paths:
+        if not board_db_path.is_file():
+            continue
+        try:
+            with sqlite3.connect(board_db_path.as_uri() + "?mode=ro", uri=True) as board_conn:
+                board_conn.row_factory = sqlite3.Row
+                rows = board_conn.execute(
+                    f"SELECT id FROM tasks WHERE id IN ({placeholders})",
+                    tuple(unique),
+                ).fetchall()
+            existing.update(r["id"] for r in rows)
+            if cross_board_refs is not None:
+                board_slug = (
+                    DEFAULT_BOARD
+                    if board_db_path == kanban_home() / "kanban.db"
+                    else board_db_path.parent.name
+                )
+                for row in rows:
+                    if (
+                        row["id"] not in local_existing
+                        and row["id"] not in cross_board_refs
+                    ):
+                        cross_board_refs[row["id"]] = board_slug
+        except (OSError, sqlite3.Error):
+            continue
     return [m for m in unique if m not in existing]
 
 
@@ -5516,15 +5557,30 @@ def complete_task(
         )
     # Prose-scan the summary + result for t_<hex> references that do
     # not resolve. Advisory — does not block the completion. Runs in
-    # its own txn so the completion itself is already durable by the
-    # time we emit the warning.
+    # its own txn so the completion itself is already durable by
+    # the time we emit the warning.
     scan_text = " ".join(filter(None, [summary, result]))
     if scan_text:
-        phantom_refs = _scan_prose_for_phantom_ids(conn, scan_text)
+        cross_board_refs: dict[str, str] = {}
+        phantom_refs = _scan_prose_for_phantom_ids(
+            conn, scan_text, cross_board_refs=cross_board_refs
+        )
         # Drop any phantom refs that were already flagged as verified
         # above (shouldn't happen — verified means they exist — but
         # belt-and-suspenders).
         phantom_refs = [p for p in phantom_refs if p not in set(verified_cards)]
+        if cross_board_refs:
+            with write_txn(conn):
+                for ref, board_slug in cross_board_refs.items():
+                    _append_event(
+                        conn, task_id, "cross_board_references",
+                        {
+                            "ref": ref,
+                            "board": board_slug,
+                            "source": "completion_summary",
+                        },
+                        run_id=run_id,
+                    )
         if phantom_refs:
             with write_txn(conn):
                 _append_event(

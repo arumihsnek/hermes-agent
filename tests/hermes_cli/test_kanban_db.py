@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import os
 import sqlite3
 import subprocess
@@ -1681,3 +1682,62 @@ def test_bare_connect_does_not_close_on_context_exit(tmp_path):
     # Still usable after with-block exit (the leak).
     conn.execute("SELECT 1").fetchone()
     conn.close()  # explicit close to avoid leaking THIS test
+
+
+def test_scan_prose_resolves_local_task_id(kanban_home):
+    conn = kb.connect()
+    try:
+        task_id = kb.create_task(conn, title="local")
+        assert kb._scan_prose_for_phantom_ids(conn, f"completed {task_id}") == []
+    finally:
+        conn.close()
+
+
+def test_scan_prose_resolves_task_id_on_another_board(kanban_home):
+    local = kb.connect()
+    other = kb.connect(board="other-board")
+    try:
+        task_id = kb.create_task(other, title="cross-board")
+        assert kb._scan_prose_for_phantom_ids(local, f"completed {task_id}") == []
+    finally:
+        other.close()
+        local.close()
+
+
+def test_scan_prose_reports_id_missing_from_all_boards(kanban_home):
+    conn = kb.connect()
+    try:
+        phantom = "t_0123456789abcdef"
+        assert kb._scan_prose_for_phantom_ids(conn, f"referenced {phantom}") == [phantom]
+    finally:
+        conn.close()
+
+
+def test_completion_summary_cross_board_reference_emits_no_warning(kanban_home):
+    local = kb.connect()
+    other = kb.connect(board="other-board")
+    try:
+        cross_board_id = kb.create_task(other, title="referenced task")
+        completing_id = kb.create_task(local, title="completion")
+        assert kb.complete_task(
+            local,
+            completing_id,
+            summary=f"Completed review; see {cross_board_id} on other-board.",
+        )
+        warning = local.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? "
+            "AND kind='suspected_hallucinated_references'",
+            (completing_id,),
+        ).fetchone()
+        assert warning is None
+        info = local.execute(
+            "SELECT payload FROM task_events WHERE task_id=? "
+            "AND kind='cross_board_references'",
+            (completing_id,),
+        ).fetchone()
+        assert info is not None
+        assert json.loads(info["payload"])["ref"] == cross_board_id
+        assert json.loads(info["payload"])["board"] == "other-board"
+    finally:
+        other.close()
+        local.close()
