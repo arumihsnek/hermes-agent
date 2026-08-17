@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
+import re
 import threading
 import time
 import uuid
@@ -283,6 +285,9 @@ class CodexAppServerSession:
         on_event: Optional[Callable[[dict], None]] = None,
         request_routing: Optional[_ServerRequestRouting] = None,
         client_factory: Optional[Callable[..., CodexAppServerClient]] = None,
+        mcp_readiness: Optional[bool] = None,
+        mcp_ready_timeout: float = 10.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._cwd = cwd or os.getcwd()
         self._codex_bin = codex_bin
@@ -297,6 +302,9 @@ class CodexAppServerSession:
         self._on_event = on_event  # Display hook (kawaii spinner ticks etc.)
         self._routing = request_routing or _ServerRequestRouting()
         self._client_factory = client_factory or CodexAppServerClient
+        self._mcp_readiness = mcp_readiness
+        self._mcp_ready_timeout = mcp_ready_timeout
+        self._clock = clock
 
         self._client: Optional[CodexAppServerClient] = None
         self._thread_id: Optional[str] = None
@@ -329,6 +337,8 @@ class CodexAppServerSession:
             client_version=_get_hermes_version(),
         )
         # Permission selection is intentionally NOT sent on thread/start.
+        if self._mcp_readiness_enabled():
+            self._wait_for_mcp_ready()
         # Two reasons (live-tested against codex 0.130.0):
         #   1. `thread/start.permissions` is gated behind the experimentalApi
         #      capability on this codex version — we'd have to opt in during
@@ -372,6 +382,78 @@ class CodexAppServerSession:
             self._cwd,
         )
         return self._thread_id
+
+    def _mcp_readiness_enabled(self) -> bool:
+        """Return whether the configured runtime includes hermes-tools."""
+        if self._mcp_readiness is not None:
+            return self._mcp_readiness
+        codex_home = self._codex_home or os.environ.get("CODEX_HOME")
+        config_path = Path(codex_home or Path.home() / ".codex") / "config.toml"
+        try:
+            config = config_path.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        return bool(re.search(r"(?m)^\s*\[mcp_servers[.]['\"]?hermes-tools", config))
+
+    @staticmethod
+    def _mcp_notification_identity(params: dict) -> Optional[str]:
+        for key in ("name", "serverName", "server_name"):
+            value = params.get(key)
+            if value is not None:
+                return str(value)
+        return None
+
+    def _wait_for_mcp_ready(self) -> None:
+        """Fail closed until hermes-tools is ready and has a non-empty catalog."""
+        assert self._client is not None
+        deadline = self._clock() + self._mcp_ready_timeout
+        while self._clock() < deadline:
+            note = self._client.take_notification(
+                timeout=min(0.1, max(0.0, deadline - self._clock()))
+            )
+            if note is None or not isinstance(note, dict):
+                continue
+            if note.get("method") != "mcpServer/startupStatus/updated":
+                continue
+            params = note.get("params")
+            if not isinstance(params, dict):
+                continue
+            if self._mcp_notification_identity(params) != "hermes-tools":
+                continue
+            status = params.get("status")
+            if status in {"failed", "cancelled"}:
+                raise CodexAppServerError(
+                    code=-32001,
+                    message=f"MCP hermes-tools startup {status}",
+                )
+            if status != "ready":
+                continue
+            response = self._client.request(
+                "mcpServerStatus/list", {},
+                timeout=min(10.0, max(0.1, deadline - self._clock())),
+            )
+            if not isinstance(response, dict):
+                raise CodexAppServerError(
+                    code=-32002, message="MCP hermes-tools status response is malformed"
+                )
+            data = response.get("data")
+            if not isinstance(data, list):
+                raise CodexAppServerError(
+                    code=-32002, message="MCP hermes-tools catalog is missing"
+                )
+            server = next(
+                (entry for entry in data
+                 if isinstance(entry, dict) and entry.get("name") == "hermes-tools"),
+                None,
+            )
+            tools = server.get("tools") if isinstance(server, dict) else None
+            if not isinstance(tools, (dict, list)) or not tools:
+                raise CodexAppServerError(
+                    code=-32003,
+                    message="MCP hermes-tools catalog is empty or invalid",
+                )
+            return
+        raise TimeoutError("timed out waiting for MCP hermes-tools readiness")
 
     def close(self) -> None:
         if self._closed:

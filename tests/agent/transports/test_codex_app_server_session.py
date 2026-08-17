@@ -122,6 +122,7 @@ def make_session(client: FakeClient, **kwargs) -> CodexAppServerSession:
     return CodexAppServerSession(
         cwd="/tmp",
         client_factory=lambda **kw: client,
+        mcp_readiness=kwargs.pop("mcp_readiness", False),
         **kwargs,
     )
 
@@ -152,6 +153,18 @@ class TestTurnInputCoercion:
 # ---- lifecycle ----
 
 class TestLifecycle:
+    @staticmethod
+    def _mcp_client(catalog):
+        client = FakeClient()
+        client._request_handler = lambda method, params: (
+            {"thread": {"id": "thread-fake-001"}}
+            if method == "thread/start" else
+            {"data": catalog}
+            if method == "mcpServerStatus/list" else
+            {"turn": {"id": "turn-fake-001"}}
+        )
+        return client
+
     def test_ensure_started_is_idempotent(self):
         client = FakeClient()
         s = make_session(client)
@@ -161,6 +174,97 @@ class TestLifecycle:
         # thread/start should be called exactly once
         method_calls = [m for (m, _) in client.requests if m == "thread/start"]
         assert len(method_calls) == 1
+
+    def test_ready_catalog_allows_exactly_one_turn_start(self):
+        client = self._mcp_client([{"name": "hermes-tools", "tools": {"terminal": {}}}])
+        client.queue_notification(
+            "mcpServer/startupStatus/updated", name="hermes-tools", status="ready"
+        )
+        client.queue_notification(
+            "turn/completed", threadId="t",
+            turn={"id": "tu1", "status": "completed", "error": None},
+        )
+        result = make_session(client, mcp_readiness=True).run_turn("hi", turn_timeout=1)
+        assert result.error is None
+        assert [m for m, _ in client.requests].count("turn/start") == 1
+        assert [m for m, _ in client.requests].count("mcpServerStatus/list") == 1
+
+    @pytest.mark.parametrize("catalog", [[], [{"name": "other", "tools": {}}],
+                                           [{"name": "hermes-tools", "tools": {}}]])
+    def test_missing_or_empty_required_catalog_fails_closed(self, catalog):
+        client = self._mcp_client(catalog)
+        client.queue_notification(
+            "mcpServer/startupStatus/updated", name="hermes-tools", status="ready"
+        )
+        result = make_session(client, mcp_readiness=True).run_turn("hi", turn_timeout=1)
+        assert result.error and "MCP" in result.error
+        assert not any(m == "turn/start" for m, _ in client.requests)
+
+    @pytest.mark.parametrize("status", ["failed", "cancelled"])
+    def test_failed_or_cancelled_required_server_fails_closed(self, status):
+        client = self._mcp_client([])
+        client.queue_notification(
+            "mcpServer/startupStatus/updated", name="hermes-tools", status=status
+        )
+        result = make_session(client, mcp_readiness=True).run_turn("hi", turn_timeout=1)
+        assert result.error and status in result.error
+        assert not any(m == "turn/start" for m, _ in client.requests)
+
+    def test_wrong_server_and_delayed_ready_are_ignored_until_valid(self):
+        client = self._mcp_client([{"name": "hermes-tools", "tools": {"terminal": {}}}])
+        client.queue_notification(
+            "mcpServer/startupStatus/updated", name="optional", status="ready"
+        )
+        client.queue_notification(
+            "mcpServer/startupStatus/updated", name="hermes-tools", status="starting"
+        )
+        client.queue_notification(
+            "mcpServer/startupStatus/updated", name="hermes-tools", status="ready"
+        )
+        client.queue_notification(
+            "mcpServer/startupStatus/updated", name="hermes-tools", status="ready"
+        )
+        client.queue_notification(
+            "turn/completed", threadId="t",
+            turn={"id": "tu1", "status": "completed", "error": None},
+        )
+        result = make_session(client, mcp_readiness=True).run_turn("hi", turn_timeout=1)
+        assert result.error is None
+        assert [m for m, _ in client.requests].count("mcpServerStatus/list") == 1
+
+    def test_status_list_method_not_found_fails_closed(self):
+        from agent.transports.codex_app_server import CodexAppServerError
+        client = FakeClient()
+        client.queue_notification(
+            "mcpServer/startupStatus/updated", name="hermes-tools", status="ready"
+        )
+        def reject(method, params):
+            if method == "mcpServerStatus/list":
+                raise CodexAppServerError(-32601, "Method not found")
+            return {"thread": {"id": "thread-fake-001"}}
+        client._request_handler = reject
+        result = make_session(client, mcp_readiness=True).run_turn("hi", turn_timeout=1)
+        assert result.error and "Method not found" in result.error
+        assert not any(m == "turn/start" for m, _ in client.requests)
+
+    def test_timeout_fails_closed_without_sleep_or_turn_start(self):
+        client = FakeClient()
+        result = make_session(client, mcp_readiness=True, mcp_ready_timeout=0).run_turn(
+            "hi", turn_timeout=1
+        )
+        assert result.error and "timed out waiting for MCP" in result.error
+        assert not any(m == "turn/start" for m, _ in client.requests)
+
+    def test_disabled_mcp_fast_path_does_not_probe(self):
+        client = FakeClient()
+        client.queue_notification(
+            "turn/completed", threadId="t",
+            turn={"id": "tu1", "status": "completed", "error": None},
+        )
+        result = make_session(client, mcp_readiness=False).run_turn("hi", turn_timeout=1)
+        assert result.error is None
+        assert not any(m == "mcpServerStatus/list" for m, _ in client.requests)
+        assert any(m == "turn/start" for m, _ in client.requests)
 
     def test_thread_start_passes_cwd_only(self):
         """thread/start carries cwd. We intentionally do NOT pass `permissions`
