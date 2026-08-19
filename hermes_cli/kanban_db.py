@@ -8211,9 +8211,22 @@ def _pid_alive(pid: Optional[int]) -> bool:
     """
     if not pid or pid <= 0:
         return False
-    from gateway.status import _pid_exists
-    if not _pid_exists(int(pid)):
+    try:
+        from gateway.status import _pid_exists
+        _gateway_pid_exists = _pid_exists
+    except (ImportError, ModuleNotFoundError):
+        # The MCP server's venv may lack gateway transitive deps (e.g.
+        # PyYAML).  Fall back to POSIX kill(0) which is sufficient for
+        # liveness without the gateway's richer zombie/process-state
+        # probing.
+        _gateway_pid_exists = None
+    if _gateway_pid_exists is not None and not _gateway_pid_exists(int(pid)):
         return False
+    if _gateway_pid_exists is None:
+        try:
+            os.kill(int(pid), 0)
+        except (OSError, ProcessLookupError):
+            return False
     # Still here → process exists. Check for zombie on platforms
     # where we have a cheap, deterministic process-state probe.
     if sys.platform == "linux":
