@@ -2185,8 +2185,21 @@ def warn_deprecated_cwd_env_vars(config: Optional[Dict[str, Any]] = None) -> Non
     These env vars are deprecated — the canonical setting is terminal.cwd
     in config.yaml.  Prints a migration hint to stderr.
     """
-    messaging_cwd = os.environ.get("MESSAGING_CWD")
-    terminal_cwd_env = os.environ.get("TERMINAL_CWD")
+    # Inspect the on-disk .env, not os.environ. The terminal/config bridge and
+    # worker launchers intentionally populate these names in child processes;
+    # those runtime values are not deprecated user settings.
+    try:
+        dotenv_env = load_env()
+    except Exception:
+        dotenv_env = {}
+    messaging_cwd = dotenv_env.get("MESSAGING_CWD")
+    terminal_cwd_env = dotenv_env.get("TERMINAL_CWD")
+    kanban_worker_workspace = os.environ.get("HERMES_KANBAN_WORKSPACE")
+    is_kanban_workspace_pin = bool(
+        os.environ.get("HERMES_KANBAN_TASK")
+        and kanban_worker_workspace
+        and terminal_cwd_env == kanban_worker_workspace
+    )
 
     if config is None:
         try:
@@ -2205,7 +2218,7 @@ def warn_deprecated_cwd_env_vars(config: Optional[Dict[str, Any]] = None) -> Non
             f"  \033[33m⚠\033[0m MESSAGING_CWD={messaging_cwd} found in .env — "
             f"this is deprecated."
         )
-    if terminal_cwd_env and not config_has_explicit_cwd:
+    if terminal_cwd_env and not config_has_explicit_cwd and not is_kanban_workspace_pin:
         # TERMINAL_CWD in env but not from config bridge — likely from .env
         lines.append(
             f"  \033[33m⚠\033[0m TERMINAL_CWD={terminal_cwd_env} found in .env — "

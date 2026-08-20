@@ -308,6 +308,9 @@ def _authoritative_workspace_root(task_id: str = "default") -> str | None:
     return _configured_terminal_cwd()
 
 
+
+
+
 def _resolve_base_dir(
     task_id: str = "default",
     *,

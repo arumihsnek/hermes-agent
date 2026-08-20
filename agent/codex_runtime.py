@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List
@@ -674,6 +675,116 @@ def make_codex_app_server_event_bridge(agent) -> Callable[[dict], None]:
     return on_event
 
 
+# ---------------------------------------------------------------------------
+# hermes-tools MCP callback context forwarding
+#
+# Codex builds each configured MCP subprocess's environment from the
+# server's static `env` table in config.toml — it does NOT inherit the
+# app-server process environment (verified against codex 0.147: only the
+# base vars + the config env table reach the child). The kanban gates in
+# tools/kanban_tools.py therefore ran without the parent turn's effective
+# toolset context: an orchestrator whose config enabled `kanban` via
+# platform_toolsets.cli (resolved into AIAgent.enabled_toolsets) saw
+# kanban_list / kanban_create / kanban_unblock / kanban_link vanish from
+# the codex callback surface.
+#
+# The codex app-server `-c` config override is the per-spawn dynamic
+# carrier: `-c 'mcp_servers.hermes-tools.env.<KEY>="<value>"'` merges
+# into the hermes-tools server's env table for that subprocess only,
+# leaving HERMES_QUIET / HERMES_REDACT_SECRETS from config.toml intact.
+# The parent AIAgent / codex runtime is the authority for the effective
+# toolsets; this module forwards that context across the boundary.
+# ---------------------------------------------------------------------------
+
+# Worker identity vars the kanban dispatcher sets on a spawned worker
+# (hermes_cli/kanban_db.py::_default_spawn). Without them in the callback
+# env, the kanban gates fail OPEN (a worker whose profile has the kanban
+# toolset would also receive orchestrator-only tools like kanban_list /
+# kanban_unblock) and the worker cannot resolve its own task id for
+# kanban_complete / kanban_heartbeat. Forwarded only when this process
+# actually owns the dispatcher's task (see codex_mcp_context_args).
+_MCP_FORWARDED_KANBAN_ENV_KEYS = (
+    "HERMES_KANBAN_TASK",
+    "HERMES_KANBAN_RUN_ID",
+    "HERMES_KANBAN_BOARD",
+    "HERMES_KANBAN_DB",
+    "HERMES_KANBAN_CLAIM_LOCK",
+    "HERMES_SESSION_ID",
+)
+
+
+def _mcp_env_override_args(key: str, value: str) -> list[str]:
+    """Build codex app-server ``-c`` args that merge ``key=value`` into the
+    hermes-tools MCP server's env table.
+
+    Values are JSON-escaped so they form a valid TOML basic string (Windows
+    paths, board slugs with special characters).
+    """
+    return ["-c", f"mcp_servers.hermes-tools.env.{key}={json.dumps(value)}"]
+
+
+def codex_mcp_context_args(agent: Any) -> list[str]:
+    """Build the ``-c`` overrides that forward the parent turn's effective
+    toolset context into the hermes-tools MCP callback.
+
+    Returns an empty list when there is nothing to forward. The parent
+    AIAgent is authoritative for the effective toolsets; the callback
+    subprocess cannot inherit them through codex's env filter, so they
+    ride the per-spawn config override instead.
+
+    Forwarded:
+    - ``HERMES_EFFECTIVE_TOOLSETS`` / ``HERMES_DISABLED_TOOLSETS`` — the
+      parent turn's enabled/disabled toolsets (from
+      ``AIAgent.enabled_toolsets`` / ``AIAgent.disabled_toolsets``, which
+      the CLI/gateway resolve from ``platform_toolsets.<platform>``).
+    - Dispatcher worker identity (``HERMES_KANBAN_TASK`` etc.) — only when
+      this process owns the dispatcher's task; never from a delegated child
+      or a cron job fired in-process from a worker.
+    - ``HERMES_DELEGATED_CHILD_CONTEXT`` — re-asserted for the callback so
+      the kanban gates fail closed for delegate_task children.
+    """
+    args: list[str] = []
+
+    effective = getattr(agent, "enabled_toolsets", None) or []
+    if effective:
+        args.extend(
+            _mcp_env_override_args(
+                "HERMES_EFFECTIVE_TOOLSETS",
+                ",".join(str(t) for t in effective),
+            )
+        )
+    disabled = getattr(agent, "disabled_toolsets", None) or []
+    if disabled:
+        args.extend(
+            _mcp_env_override_args(
+                "HERMES_DISABLED_TOOLSETS",
+                ",".join(str(t) for t in disabled),
+            )
+        )
+
+    try:
+        from agent.delegation_context import (
+            is_delegated_child_process_context,
+            is_dispatcher_owned_worker_context,
+        )
+    except Exception:  # pragma: no cover - defensive
+        return args
+
+    if (
+        os.environ.get("HERMES_KANBAN_TASK")
+        and is_dispatcher_owned_worker_context()
+    ):
+        for key in _MCP_FORWARDED_KANBAN_ENV_KEYS:
+            value = os.environ.get(key)
+            if value:
+                args.extend(_mcp_env_override_args(key, value))
+
+    if is_delegated_child_process_context():
+        args.extend(_mcp_env_override_args("HERMES_DELEGATED_CHILD_CONTEXT", "1"))
+
+    return args
+
+
 def run_codex_app_server_turn(
     agent,
     *,
@@ -739,6 +850,21 @@ def run_codex_app_server_turn(
         # users see no live tool-progress or interim commentary while
         # codex_app_server is running — only the final answer (#33200).
         # Supersedes the narrower item/started-only bridge from #38835.
+        #
+        # Forward the parent turn's effective toolset context into the
+        # hermes-tools MCP callback (kanban orchestrator tools, worker
+        # identity, delegated-child lineage). Codex filters the app-server
+        # env for MCP children, so the context rides the per-spawn `-c`
+        # config override instead (see codex_mcp_context_args).
+        mcp_context_args = codex_mcp_context_args(agent)
+        client_factory = None
+        if mcp_context_args:
+            from functools import partial
+
+            from agent.transports.codex_app_server import CodexAppServerClient
+
+            client_factory = partial(CodexAppServerClient, extra_args=mcp_context_args)
+
         agent._codex_session = CodexAppServerSession(
             cwd=cwd,
             approval_callback=approval_callback,
@@ -747,6 +873,7 @@ def run_codex_app_server_turn(
                 auto_approve_apply_patch=auto_approve_requests,
             ),
             on_event=make_codex_app_server_event_bridge(agent),
+            client_factory=client_factory,
         )
 
     # NOTE: the user message is ALREADY appended to messages by the
