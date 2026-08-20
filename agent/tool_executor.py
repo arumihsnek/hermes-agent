@@ -53,6 +53,36 @@ from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context
 
 logger = logging.getLogger(__name__)
 
+# ── Terminal kanban detection ─────────────────────────────────────────
+# After a worker successfully calls kanban_complete or kanban_block, the
+# conversation loop must halt immediately.  The artifacts/result are
+# frozen at completion time; allowing further tool execution lets the
+# workspace diverge from what was declared, producing stale accepted
+# output.  This module provides detection; the conversation loop owns
+# the halt decision.
+
+_TERMINAL_KANBAN_TOOLS = frozenset({"kanban_complete", "kanban_block"})
+
+
+def _is_terminal_kanban_success(tool_name: str, result: str) -> bool:
+    """True when *tool_name* is a terminal kanban tool and *result*
+    indicates a successful DB transition.
+
+    Only inspects the tool result string from the just-executed call,
+    not historical messages.  A failed/errored terminal call must NOT
+    halt the loop — the worker may need to retry or take corrective
+    action.
+    """
+    if tool_name not in _TERMINAL_KANBAN_TOOLS:
+        return False
+    try:
+        parsed = json.loads(result) if isinstance(result, str) else None
+    except (json.JSONDecodeError, TypeError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    return parsed.get("ok") is True
+
 
 def _ensure_file_checkpoint(
     agent,
@@ -1721,6 +1751,13 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         ):
             return
 
+        # ── Terminal kanban early-stop signal (concurrent path) ─────
+        if (
+            not getattr(agent, "_incremental_persistence_failed", False)
+            and _is_terminal_kanban_success(name, function_result)
+        ):
+            agent._terminal_kanban_completed = True
+
         # Every completion surface is downstream of the canonical append. If
         # the UI bridge or process dies while projecting one of these events,
         # resume can reconstruct the tool result that was already visible.
@@ -2526,6 +2563,20 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             stage=f"tool result {function_name}",
         ):
             return
+
+        # ── Terminal kanban early-stop signal ───────────────────────
+        # After a successful kanban_complete / kanban_block the task's
+        # artifacts and result are frozen.  Allowing the conversation
+        # loop to schedule another model turn (which may execute more
+        # file/write/terminal tools) lets the workspace diverge from the
+        # declared output, producing stale accepted artifacts.  Set a
+        # turn-scoped flag so the conversation loop can halt immediately
+        # after _execute_tool_calls() returns.
+        if (
+            not getattr(agent, "_incremental_persistence_failed", False)
+            and _is_terminal_kanban_success(function_name, function_result)
+        ):
+            agent._terminal_kanban_completed = True
 
         # UI completion/progress events are projections of the canonical tool
         # row, never a competing in-memory authority.
