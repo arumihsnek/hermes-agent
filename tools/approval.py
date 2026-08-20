@@ -4137,6 +4137,169 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
     return {"resolved": resolved, "choice": choice, "reason": entry.reason}
 
 
+def _check_terminal_workspace_boundary(command: str) -> dict | None:
+    """Check if a terminal command attempts to write outside the Kanban workspace.
+
+    This is a narrow, heuristic guard for Kanban task workers (HERMES_KANBAN_TASK set).
+    It detects obvious filesystem writes and package-manager installs that target
+    paths outside the declared HERMES_KANBAN_WORKSPACE.
+
+    We do NOT attempt full shell parsing — that would be a V4-sized sandbox redesign.
+    Instead, we check for well-known dangerous patterns that write to absolute paths
+    or use package managers (pip, npm, apt, etc.) which could mutate system state.
+
+    Returns a block result dict (matching check_all_command_guards return format)
+    if the command should be blocked, or None if allowed.
+
+    FAIL-CLOSED: If HERMES_KANBAN_TASK is set but HERMES_KANBAN_WORKSPACE cannot
+    be resolved/validated, the guard returns a block result.
+    """
+    # Only enforce for Kanban task workers.
+    kanban_task = os.environ.get("HERMES_KANBAN_TASK")
+    if not kanban_task:
+        return None
+
+    # Resolve the workspace (same logic as _get_kanban_task_workspace in file_tools).
+    workspace = os.environ.get("HERMES_KANBAN_WORKSPACE")
+    if not workspace:
+        return {
+            "approved": False,
+            "message": (
+                f"Command denied: Kanban task worker "
+                f"(HERMES_KANBAN_TASK={kanban_task!r}) cannot resolve its assigned "
+                f"workspace (HERMES_KANBAN_WORKSPACE unset). The workspace must be "
+                f"an existing absolute directory. This is a fail-closed guard."
+            ),
+            "pattern_key": "kanban-workspace-unset",
+            "description": "Kanban workspace not declared",
+        }
+
+    try:
+        # We can't import _expand_tilde from file_tools here (circular import),
+        # so inline the minimal tilde expansion we need.
+        expanded = os.path.expanduser(workspace)
+        if not os.path.isabs(expanded):
+            return {
+                "approved": False,
+                "message": (
+                    f"Command denied: Kanban task worker "
+                    f"(HERMES_KANBAN_TASK={kanban_task!r}) has relative workspace "
+                    f"HERMES_KANBAN_WORKSPACE={workspace!r}. The dispatcher must set "
+                    f"an absolute path. This is a fail-closed guard."
+                ),
+                "pattern_key": "kanban-workspace-relative",
+                "description": "Kanban workspace path is relative",
+            }
+        workspace_real = os.path.realpath(expanded)
+        if not os.path.isdir(workspace_real):
+            return {
+                "approved": False,
+                "message": (
+                    f"Command denied: Kanban task worker "
+                    f"(HERMES_KANBAN_TASK={kanban_task!r}) declared workspace "
+                    f"{workspace_real!r} does not exist as a directory. "
+                    f"This is a fail-closed guard."
+                ),
+                "pattern_key": "kanban-workspace-missing",
+                "description": "Kanban workspace does not exist",
+            }
+    except (OSError, ValueError, RuntimeError):
+        return {
+            "approved": False,
+            "message": (
+                f"Command denied: Kanban task worker "
+                f"(HERMES_KANBAN_TASK={kanban_task!r}) cannot resolve its workspace "
+                f"path. This is a fail-closed guard."
+            ),
+            "pattern_key": "kanban-workspace-resolution-error",
+            "description": "Kanban workspace resolution failed",
+        }
+
+    # Patterns that indicate a filesystem write to an absolute path.
+    # We look for: redirection (>, >>), tee, cp, mv, rsync, install, etc. with absolute paths.
+    # This is heuristic — false positives are possible but the guard is narrow.
+    write_patterns = [
+        # Redirection to absolute path
+        (r'>\s*(/\S+)', "filesystem write via redirection to absolute path"),
+        (r'>>\s*(/\S+)', "filesystem append via redirection to absolute path"),
+        # tee to absolute path
+        (r'\btee\b.*\s(/\S+)', "filesystem write via tee to absolute path"),
+        # cp/mv/rsync/install to absolute path
+        (r'\bcp\b.*\s(/\S+)', "filesystem copy to absolute path"),
+        (r'\bmv\b.*\s(/\S+)', "filesystem move to absolute path"),
+        (r'\brsync\b.*\s(/\S+)', "filesystem sync to absolute path"),
+        (r'\binstall\b.*\s(/\S+)', "filesystem install to absolute path"),
+        # dd to absolute path
+        (r'\bdd\b.*\bof=\s*(/\S+)', "disk write via dd to absolute path"),
+    ]
+
+    for pattern_re, desc in write_patterns:
+        match = re.search(pattern_re, command)
+        if match:
+            # Extract the target path from the capture group
+            target_path = match.group(1)
+            # Check if the target path is inside the workspace
+            try:
+                target_real = os.path.realpath(target_path)
+                if target_real == workspace_real or target_real.startswith(workspace_real + os.sep):
+                    # Target is inside workspace — allow this write
+                    continue
+            except (OSError, ValueError, RuntimeError):
+                # If we can't resolve the path, be conservative and block
+                pass
+            # Target is outside workspace (or resolution failed) — block
+            return {
+                "approved": False,
+                "message": (
+                    f"Command denied: Kanban task worker (HERMES_KANBAN_TASK={kanban_task!r}) "
+                    f"attempted {desc} outside its workspace {workspace_real!r}. "
+                    f"Task workers may only write inside their declared workspace."
+                ),
+                "pattern_key": "kanban-workspace-write-outside",
+                "description": f"workspace boundary: {desc}",
+            }
+
+    # Package manager install patterns — these mutate system/package state.
+    # We block these for task workers unless they're explicitly in the workspace.
+    # Note: pip install with --target or --prefix inside workspace would be OK,
+    # but we don't parse that deeply. The guard is conservative.
+    pkg_patterns = [
+        (r'\bpip\b.*\binstall\b', "pip install (package install)"),
+        (r'\bpip3\b.*\binstall\b', "pip3 install (package install)"),
+        (r'\bpython\s+-m\s+pip\b.*\binstall\b', "python -m pip install (package install)"),
+        (r'\bnpm\b.*\binstall\b', "npm install (package install)"),
+        (r'\byarn\b.*\badd\b', "yarn add (package install)"),
+        (r'\bpnpm\b.*\badd\b', "pnpm add (package install)"),
+        (r'\bapt\b.*\binstall\b', "apt install (system package install)"),
+        (r'\bapt-get\b.*\binstall\b', "apt-get install (system package install)"),
+        (r'\bapk\b.*\badd\b', "apk add (system package install)"),
+        (r'\bdnf\b.*\binstall\b', "dnf install (system package install)"),
+        (r'\byum\b.*\binstall\b', "yum install (system package install)"),
+        (r'\bpacman\b.*\b-S\b', "pacman -S (system package install)"),
+        (r'\bconda\b.*\binstall\b', "conda install (package install)"),
+        (r'\bmamba\b.*\binstall\b', "mamba install (package install)"),
+        (r'\bpoetry\b.*\badd\b', "poetry add (package install)"),
+        (r'\buv\b.*\badd\b', "uv add (package install)"),
+        (r'\buv\b.*\bpip\b.*\binstall\b', "uv pip install (package install)"),
+    ]
+
+    for pattern_re, desc in pkg_patterns:
+        if re.search(pattern_re, command):
+            return {
+                "approved": False,
+                "message": (
+                    f"Command denied: Kanban task worker (HERMES_KANBAN_TASK={kanban_task!r}) "
+                    f"attempted {desc} outside its workspace {workspace_real!r}. "
+                    f"Task workers may not run package managers that mutate system state. "
+                    f"Use virtual environments or workspace-local installs instead."
+                ),
+                "pattern_key": "kanban-workspace-pkg-install",
+                "description": f"workspace boundary: {desc}",
+            }
+
+    return None
+
+
 def check_all_command_guards(command: str, env_type: str,
                              approval_callback=None,
                              has_host_access: bool = False) -> dict:
@@ -4164,6 +4327,14 @@ def check_all_command_guards(command: str, env_type: str,
     if is_hardline:
         logger.warning("Hardline block: %s (command: %s)", hardline_desc, command[:200])
         return _hardline_block_result(hardline_desc, command)
+
+    # Kanban workspace boundary guard for terminal commands — fail-closed for task workers.
+    # When HERMES_KANBAN_TASK is set, terminal commands that write to the filesystem
+    # outside the declared HERMES_KANBAN_WORKSPACE are blocked. This is a narrow guard
+    # for obvious filesystem/package-manager writes; we do not attempt full shell semantics.
+    workspace_guard = _check_terminal_workspace_boundary(command)
+    if workspace_guard:
+        return workspace_guard
 
     # == Sudo stdin guard ==
     # Like the hardline floor above, this is unconditional: there is never a
