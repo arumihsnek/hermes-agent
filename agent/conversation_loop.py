@@ -1759,6 +1759,12 @@ def run_conversation(
     # Per-turn diagnostic: a failed compression-tip adoption in a previous
     # turn's flush must not be reported against this turn.
     agent._compression_adoption_failed = False
+    # After a worker calls kanban_complete or kanban_block successfully,
+    # the conversation loop must halt immediately.  The artifacts/result
+    # are frozen at completion time; allowing further tool execution lets
+    # the workspace diverge from what was declared.  Reset each turn so
+    # a stale signal from a previous turn cannot leak.
+    agent._terminal_kanban_completed = False
 
     # Main conversation loop counters (pure locals consumed by the loop below).
     api_call_count = 0
@@ -7154,6 +7160,17 @@ def run_conversation(
                                 agent.stream_delta_callback(None)
                             except Exception:
                                 pass
+                    break
+
+                if getattr(agent, "_terminal_kanban_completed", False):
+                    # A successful kanban_complete or kanban_block just
+                    # executed.  The task's artifacts/result are frozen;
+                    # allowing another model turn risks workspace mutations
+                    # that silently diverge from the declared output.
+                    # Break cleanly so finalize_turn can persist and the
+                    # worker exits with rc=0 (not a protocol violation).
+                    _turn_exit_reason = "terminal_kanban_complete"
+                    final_response = None
                     break
 
                 # Reset per-turn retry counters after successful tool
