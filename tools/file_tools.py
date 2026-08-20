@@ -285,7 +285,7 @@ def _authoritative_workspace_root(task_id: str = "default") -> str | None:
          per-session, one session's ``cd`` can never leak into another
          session's resolution.
       2. A registered task/session cwd override (TUI/Desktop/ACP sessions
-         register a raw-keyed cwd before any tool runs). Normally already
+         register a raw-keyed workspace cwd before any tool runs). Normally already
          mirrored into the record at registration; kept as a direct fallback
          so a cleared/never-written record still resolves the workspace.
       3. A sentinel-free absolute ``$TERMINAL_CWD`` (the worktree path set by
@@ -306,6 +306,134 @@ def _authoritative_workspace_root(task_id: str = "default") -> str | None:
     if registered:
         return registered
     return _configured_terminal_cwd()
+
+
+def _get_kanban_task_workspace(task_id: str = "default") -> str | None:
+    """Return the absolute workspace path for a Kanban task worker.
+
+    This reads ``HERMES_KANBAN_WORKSPACE`` (and ``HERMES_KANBAN_TASK`` for
+    validation) directly from the process environment. The dispatcher pins
+    these at worker spawn (see ``hermes_cli/kanban_db.py``), so they are the
+    authoritative, tamper-proof declaration of the worker's assigned workspace.
+
+    Returns the absolute workspace path string, or ``None`` if the worker is
+    not a Kanban task worker (env vars not set) or the declared workspace
+    does not exist as a directory.
+
+    FAIL-CLOSED: If ``HERMES_KANBAN_TASK`` is set (meaning this is a task
+    worker) but ``HERMES_KANBAN_WORKSPACE`` is unset, empty, or does not
+    resolve to an existing directory, this returns ``None`` to signal that
+    the workspace boundary cannot be validated. Callers must treat this as
+    a hard denial for write operations.
+    """
+    kanban_task = os.environ.get("HERMES_KANBAN_TASK")
+    if not kanban_task:
+        # Not a Kanban worker — no workspace boundary to enforce.
+        return None
+
+    workspace = os.environ.get("HERMES_KANBAN_WORKSPACE")
+    if not workspace:
+        # Task worker but no workspace declared — fail closed.
+        return None
+
+    # Resolve and validate the workspace exists as a directory.
+    try:
+        expanded = _expand_tilde(workspace)
+        if not os.path.isabs(expanded):
+            # The dispatcher should always set an absolute path, but if it's
+            # somehow relative, treat as invalid (fail closed).
+            return None
+        real = os.path.realpath(expanded)
+        if not os.path.isdir(real):
+            # Declared workspace doesn't exist — fail closed.
+            return None
+        return real
+    except (OSError, ValueError, RuntimeError):
+        # Any resolution failure → fail closed.
+        return None
+
+
+def _check_workspace_boundary(
+    filepath: str,
+    task_id: str = "default",
+    *,
+    operation: str = "write",
+) -> str | None:
+    """Enforce that file writes/patches stay within the assigned Kanban workspace.
+
+    This is the narrow, stable guard for code-writing task workers. When
+    ``HERMES_KANBAN_TASK`` is set (i.e., the process is a dispatcher-spawned
+    worker), all file write and patch operations MUST resolve to paths inside
+    the declared ``HERMES_KANBAN_WORKSPACE``. Reads are NOT restricted.
+
+    Args:
+        filepath: The target file path (may be relative or absolute).
+        task_id: The task identifier (defaults to "default").
+        operation: The operation type ("write" or "patch") for error messages.
+
+    Returns:
+        ``None`` if the write is allowed (inside workspace, or not a Kanban
+        worker, or read operation). An error message string if the write
+        would escape the workspace boundary.
+
+    FAIL-CLOSED semantics:
+    - If ``HERMES_KANBAN_TASK`` is set but workspace cannot be resolved/
+      validated (unset, empty, non-existent, or resolution error), writes
+      are DENIED with a clear error.
+    - If the resolved target path is outside the workspace, writes are DENIED.
+    - Only the exact workspace directory and its descendants are allowed.
+    - Symlinks are resolved with ``os.path.realpath`` so a symlink pointing
+      outside the workspace cannot bypass the guard.
+    """
+    # Only enforce for write/patch operations; reads are always allowed.
+    if operation not in ("write", "patch"):
+        return None
+
+    workspace = _get_kanban_task_workspace(task_id)
+    if workspace is None:
+        # Not a Kanban worker, or workspace validation failed (fail-closed).
+        if os.environ.get("HERMES_KANBAN_TASK"):
+            return (
+                f"{operation.capitalize()} denied: Kanban task worker "
+                f"(HERMES_KANBAN_TASK={os.environ['HERMES_KANBAN_TASK']!r}) "
+                f"cannot resolve or validate its assigned workspace "
+                f"(HERMES_KANBAN_WORKSPACE). The workspace must be an "
+                f"existing absolute directory. This is a fail-closed guard."
+            )
+        return None
+
+    # Resolve the target path against the task's workspace base (same logic
+    # as _resolve_path_for_task, but we need the absolute result to compare).
+    try:
+        resolved = str(_resolve_path_for_task(filepath, task_id))
+    except (OSError, ValueError, RuntimeError):
+        return (
+            f"{operation.capitalize()} denied: could not resolve target path "
+            f"{filepath!r} for workspace boundary check."
+        )
+
+    # Normalize both to real paths (resolve symlinks) for comparison.
+    try:
+        target_real = os.path.realpath(resolved)
+        workspace_real = os.path.realpath(workspace)
+    except (OSError, ValueError, RuntimeError):
+        return (
+            f"{operation.capitalize()} denied: could not resolve real paths "
+            f"for workspace boundary check."
+        )
+
+    # Check if target is inside workspace (or exactly the workspace).
+    # Use commonprefix with trailing separator to avoid prefix collisions
+    # (e.g., /workspace/project vs /workspace/project_evil).
+    if not (target_real == workspace_real or target_real.startswith(workspace_real + os.sep)):
+        return (
+            f"{operation.capitalize()} denied: target {filepath!r} resolves to "
+            f"{target_real!r}, which is outside the assigned Kanban workspace "
+            f"{workspace_real!r}. Task workers may only write inside their "
+            f"declared workspace."
+        )
+
+    return None
 
 
 def _resolve_base_dir(
@@ -2246,6 +2374,10 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
         cross_warning = _check_cross_profile_path(path, task_id)
         if cross_warning:
             return tool_error(cross_warning)
+    # Kanban workspace boundary guard — fail-closed for task workers.
+    boundary_err = _check_workspace_boundary(path, task_id, operation="write")
+    if boundary_err:
+        return tool_error(boundary_err)
     if _is_internal_file_tool_content(content):
         return tool_error(
             "Refusing to write internal read_file display text as file content. "
@@ -2381,6 +2513,13 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
             cross_warning = _check_cross_profile_path(_p, task_id)
             if cross_warning:
                 return tool_error(cross_warning)
+    # Kanban workspace boundary guard — fail-closed for task workers.
+    # Check all write-target paths (not just content-write paths, because
+    # even Delete/Move operations modify the filesystem).
+    for _p in _paths_to_check:
+        boundary_err = _check_workspace_boundary(_p, task_id, operation="patch")
+        if boundary_err:
+            return tool_error(boundary_err)
     for _p in _content_write_paths:
         binary_doc_err = _check_binary_document_write(_p, task_id)
         if binary_doc_err:
