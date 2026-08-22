@@ -100,13 +100,25 @@ jobs:
         env:
           # Max concurrent test FILES: run_tests_parallel.py runs one pytest
           # subprocess per file out of a single ThreadPoolExecutor, so this
-          # value IS the concurrency cap. Its default is cpu_count*2, which
-          # would be 192 subprocesses here. A local measurement showed one
-          # worker per core already costing 15% more processor time for no
-          # gain in wall time, so this stays at 1.5x cores. Memory is not the
-          # limit (about 250MB per worker against 384GB) — processor
-          # contention is.
-          HERMES_TEST_WORKERS: 144
+          # value IS the concurrency cap, and its default would be cpu_count*2
+          # (192 here).
+          #
+          # Measured on this runner (96-core EPYC 7763, 377GB), whole suite,
+          # two repetitions each — see the sweep in run 32549672063:
+          #
+          #     workers   x cores   mean
+          #        48       0.5x    138s
+          #        96       1.0x    126s   <- fastest
+          #       144       1.5x    132s
+          #       192       2.0x    132s
+          #       240       2.5x    140s
+          #       288       3.0x    142s
+          #
+          # One worker per core wins, and the curve is shallow: 126s to 142s
+          # over a 6x range. The suite is not concurrency-starved at this size,
+          # so the remaining time is the slowest files plus setup, and adding
+          # workers past the core count only adds contention.
+          HERMES_TEST_WORKERS: 96
           # Ensure tests don't accidentally call real APIs
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
