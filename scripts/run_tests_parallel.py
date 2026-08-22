@@ -384,20 +384,20 @@ def _run_one_file_once(
 
     # Give this subprocess its own pytest temp root.
     #
-    # pytest derives its tmp_path root as <temproot>/pytest-of-<user>/ and, at
-    # session finish, calls cleanup_dead_symlinks() over that directory. That
-    # walk is a check-then-act: it lists the directory, tests whether the
-    # `pytest-current` symlink resolves, and then unlinks it. With every file
-    # sharing one root, a second process replaces or removes that symlink
-    # between the check and the unlink, and the first process dies with
-    # FileNotFoundError AFTER its tests all passed. The failure therefore
-    # reports as a whole-file failure with a green test summary above it.
+    # pytest builds its tmp_path root as <temproot>/pytest-of-<user>/. At the
+    # end of a session it walks that directory with cleanup_dead_symlinks().
+    # The walk lists the directory. Then it asks whether the `pytest-current`
+    # symlink resolves. Then it unlinks the symlink.
     #
-    # The odds scale with the number of processes finishing at once, so this
-    # was invisible at 8 workers and appears at 144.
+    # Every file shared one root. A second process replaced that symlink
+    # between the question and the unlink. The first process then died with
+    # FileNotFoundError after all of its tests passed.
     #
-    # One root per subprocess removes the shared directory the race needs.
-    # The parent removes the root after the attempt.
+    # The risk grows with the number of processes that finish together. At 8
+    # workers it never occurred. At 144 workers it occurs.
+    #
+    # One root for each subprocess removes the shared directory that the race
+    # needs. The parent deletes the root after the attempt.
     env = os.environ.copy()
     temproot = tempfile.mkdtemp(prefix="hermes-pytest-tmproot-")
     env["PYTEST_DEBUG_TEMPROOT"] = temproot
@@ -455,9 +455,9 @@ def _run_one_file_once(
 
         output +=  "\n"
     finally:
-        # Remove this attempt's temp root. Nothing reads it after the
-        # subprocess exits, and 3000+ of them would otherwise fill the
-        # runner's disk over one suite.
+        # Delete the temp root for this attempt. Nothing reads it after the
+        # subprocess exits. More than 3000 of them fill the disk of the
+        # runner over one suite.
         shutil.rmtree(temproot, ignore_errors=True)
 
     if rc == 5:

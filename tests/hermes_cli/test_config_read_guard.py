@@ -50,8 +50,8 @@ ALLOWLIST = {
 EXCLUDED_DIR_PARTS = {
     "tests", ".venv", ".git", ".worktrees", "node_modules", "website",
     "docs", "scripts", "examples", "apps",
-    # Compiled bytecode is not source, and sibling test processes create and
-    # delete these while this scan walks the tree.
+    # Compiled bytecode is not source. Sibling test processes also create
+    # and delete these directories while this scan walks the tree.
     "__pycache__",
 }
 
@@ -64,13 +64,17 @@ CONFIG_YAML_RE = re.compile(r"""["']config\.yaml["']""")
 
 
 def _iter_source_files():
-    # os.walk with a pruned dirnames, not rglob: rglob descends into every
-    # directory and only then filters, so it scandir()s trees this guard
-    # never inspects. Sibling test processes create and delete __pycache__
-    # entries throughout the run, and a directory that disappears mid-walk
-    # raises FileNotFoundError out of rglob and fails this test for a reason
-    # unrelated to what it asserts. Pruning skips those trees, and onerror
-    # ignores a directory that vanishes anyway.
+    # This uses os.walk with a pruned dirnames, and not rglob. rglob descends
+    # into every directory and filters after that, so it calls scandir() on
+    # __pycache__ trees that this guard never inspects. Sibling test processes
+    # create and delete those entries during the run.
+    #
+    # A directory that disappears in the middle of a walk raises
+    # FileNotFoundError out of rglob. The test then fails for a reason that it
+    # does not assert.
+    #
+    # The prune skips those trees. The onerror callback ignores a directory
+    # that disappears anyway.
     for dirpath, dirnames, filenames in os.walk(REPO_ROOT, onerror=lambda _e: None):
         dirnames[:] = [d for d in dirnames if d not in EXCLUDED_DIR_PARTS]
         for name in filenames:

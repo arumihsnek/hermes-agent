@@ -1,20 +1,20 @@
-// Run every workspace check concurrently and report all failures.
+// Run every workspace check at the same time and report all failures.
 //
-// The unit of work is a CHECK, not a workspace. A package that declares
-// `check:*` sub-scripts contributes one unit per sub-script; a package with
-// only a plain `check` contributes that. This is the same selection rule the
-// old CI matrix used, so the set of commands executed is unchanged — only
-// their scheduling is.
+// The unit of work is a CHECK, and not a workspace. A package that declares
+// `check:*` sub-scripts gives one unit for each sub-script. A package with a
+// plain `check` gives that. This is the same selection rule the old CI matrix
+// used, so the set of commands is unchanged. Only the schedule is different.
 //
-// Why not `npm run --ws check`: it is serial and stops at the first failing
-// workspace. This runs everything and fails at the end with the full list.
+// This is not `npm run --ws check`, because that command is serial and stops
+// at the first workspace that fails. This runs every unit and fails at the
+// end with the full list.
 //
-// Output is buffered per unit and printed on completion inside a collapsible
-// group. Concurrent children writing to one stdout would otherwise interleave
-// line-by-line and make a failure unreadable.
+// The output of each unit goes to a buffer and prints on completion inside a
+// group that collapses. Children that write to one stdout together interleave
+// their lines, and a failure is then hard to read.
 //
-// Usable locally: `node .github/scripts/run-workspace-checks.mjs`.
-// `--concurrency N` overrides the default, `--list` prints the units and exits.
+// This also runs on a laptop: `node .github/scripts/run-workspace-checks.mjs`.
+// `--concurrency N` sets the limit. `--list` prints the units and exits.
 
 import { execFileSync, spawn } from 'node:child_process'
 import { availableParallelism } from 'node:os'
@@ -50,8 +50,8 @@ function runUnit(unit) {
   return new Promise((resolve) => {
     const started = Date.now()
     const child = spawn(NPM, ['run', '--prefix', unit.pkg, unit.script], {
-      // Buffer rather than inherit: concurrent children sharing one stdout
-      // interleave their lines and a failure becomes unreadable.
+      // Buffer, and do not inherit. Children that share one stdout
+      // interleave their lines, and a failure is then hard to read.
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: process.platform === 'win32',
     })

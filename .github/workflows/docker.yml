@@ -80,8 +80,8 @@ jobs:
             platform: linux/amd64
             cache-from: type=gha,scope=docker-amd64
             cache-to: type=gha,mode=max,scope=docker-amd64
-          # arm64 builds on the native arm64 larger runner. Building
-          # linux/arm64 on an x64 host would fall back to qemu emulation.
+          # arm64 builds on the native arm64 larger runner. A build of
+          # linux/arm64 on an x64 host uses emulation.
           - arch: arm64
             runner: ubuntu-latest-32-arm-core
             platform: linux/arm64
@@ -171,10 +171,10 @@ jobs:
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
         run: |
-          # These drive a container per test, so they are bound by the docker
-          # daemon rather than by CPU. Cap the workers instead of taking
-          # run_tests.sh's cpu_count*2, which on the 32-core amd64 runner
-          # would try 64 concurrent containers.
+          # Each of these tests drives a container, so the docker daemon sets
+          # the limit and not the processor. This caps the workers. The
+          # default from run_tests.sh is cpu_count*2, which starts 64
+          # containers together on the 32-core amd64 runner.
           HERMES_TEST_WORKERS=$(nproc) scripts/run_tests.sh tests/docker/ --file-timeout 600
 
   # ---------------------------------------------------------------------------
