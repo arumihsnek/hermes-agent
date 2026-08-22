@@ -3,6 +3,7 @@
 
 import base64
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -964,15 +965,77 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
     return None
 
 
+def _protected_write_scope(
+        paths: list[str], task_id: str, operation: str, intent: object,
+) -> tuple[tuple[str, ...], str, str]:
+    """Build the canonical scope used by the durable protected-write ledger."""
+    from tools.protected_write_approval import protected_instruction_intent_digest
+
+    resolved_paths: list[str] = []
+    for path in paths:
+        try:
+            resolved_paths.append(str(_resolve_path_for_task(path, task_id)))
+        except (OSError, ValueError, RuntimeError):
+            resolved_paths.append(os.path.realpath(_expand_tilde(path)))
+    digest = protected_instruction_intent_digest(
+        operation=operation, paths=resolved_paths, intent=intent,
+    )
+    return tuple(sorted(set(resolved_paths))), digest, _protected_revision_digest(resolved_paths)
+
+
+def _protected_revision_digest(paths: list[str] | tuple[str, ...]) -> str:
+    """Hash the current protected-file revisions for optional approval binding."""
+    revisions: list[tuple[str, str]] = []
+    for path in sorted(set(paths)):
+        try:
+            with open(path, "rb") as handle:
+                content = handle.read()
+        except FileNotFoundError:
+            content = b"<missing>"
+        except OSError:
+            content = b"<unreadable>"
+        revisions.append((os.path.realpath(path), hashlib.sha256(content).hexdigest()))
+    encoded = json.dumps(revisions, separators=(",", ":"), sort_keys=True).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _consume_protected_write_approval(
+        paths: list[str], task_id: str, operation: str, intent: object,
+) -> bool:
+    """Consume a prior exact-scope operator grant, failing closed on errors."""
+    try:
+        from tools.protected_write_approval import consume_protected_instruction_write
+
+        resolved_paths, intent_digest, revision_digest = _protected_write_scope(
+            paths, task_id, operation, intent,
+        )
+        return consume_protected_instruction_write(
+            task_id=task_id,
+            paths=resolved_paths,
+            operation=operation,
+            intent_digest=intent_digest,
+            revision_digest=revision_digest,
+            consumed_by=f"file-tools:{task_id}",
+        )
+    except Exception as exc:
+        # A malformed/unavailable approval ledger must never become an implicit
+        # approval.  Keep the normal prompt path available when a human channel
+        # exists, while headless callers remain fail-closed below.
+        logger.warning("Protected-write approval lookup failed closed: %s", exc)
+        return False
+
+
 def _request_protected_instruction_approval(
-        reasons: list[str], task_id: str = "default") -> str | None:
+        reasons: list[str], task_id: str = "default",
+        *, paths: list[str] | None = None, operation: str = "write",
+        intent: object = None) -> str | None:
     """Ask the human to approve a write to protected instruction file(s).
 
-    Returns ``None`` when approved, or a BLOCKED error string. This gate
-    intentionally does NOT route through ``_run_approval_gate``: that gate
-    honors --yolo and session/permanent allowlists, and the entire point
-    here is one-operation approval EVERY time, with no persistent scope
-    and no yolo bypass. Fail-closed when no human channel exists.
+    Returns ``None`` when approved, or a BLOCKED error string. A trusted
+    operator may pre-authorize one exact task/path/change scope through
+    ``tools.protected_write_approval``; the matching grant is consumed before
+    this prompt path is reached. Interactive approval remains one-operation
+    only and never creates a broad allowlist entry.
     """
     targets = ", ".join(dict.fromkeys(reasons))
     description = (
@@ -987,6 +1050,15 @@ def _request_protected_instruction_approval(
         "attempt the same edit via another path (terminal, execute_code, "
         "etc.)."
     )
+
+    # Consume a grant created by a trusted operator/control-plane adapter.  It
+    # is exact-scope and single-use, so an approval for one candidate-owned
+    # AGENTS.md edit cannot authorize another path, task, or patch.  The lookup
+    # happens before any human wait, which is what makes an explicit prior
+    # direction usable by a headless retry.
+    if paths and intent is not None and _consume_protected_write_approval(
+            paths, task_id, operation, intent):
+        return None
 
     try:
         import tools.approval as _approval
@@ -1062,8 +1134,10 @@ def _request_protected_instruction_approval(
             "present to approve it.")
 
 
-def _check_protected_instruction_write(paths: list[str],
-                                       task_id: str = "default") -> str | None:
+def _check_protected_instruction_write(
+        paths: list[str], task_id: str = "default", *,
+        operation: str = "write", intent: object = None,
+) -> str | None:
     """Gate a write/patch touching protected instruction files.
 
     Returns ``None`` when no target is protected or the human approved;
@@ -1084,7 +1158,9 @@ def _check_protected_instruction_write(paths: list[str],
             reasons.append(reason)
     if not reasons:
         return None
-    return _request_protected_instruction_approval(reasons, task_id)
+    return _request_protected_instruction_approval(
+        reasons, task_id, paths=paths, operation=operation, intent=intent,
+    )
 
 
 def _check_approval_required_write(paths: list[str],
@@ -2364,7 +2440,9 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     binary_doc_err = _check_binary_document_write(path, task_id)
     if binary_doc_err:
         return tool_error(binary_doc_err)
-    protected_err = _check_protected_instruction_write([path], task_id)
+    protected_err = _check_protected_instruction_write(
+        [path], task_id, operation="write", intent=content,
+    )
     if protected_err:
         return tool_error(protected_err)
     approval_err = _check_approval_required_write([path], task_id)
@@ -2524,9 +2602,25 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
         binary_doc_err = _check_binary_document_write(_p, task_id)
         if binary_doc_err:
             return tool_error(binary_doc_err)
-    # One approval prompt for the whole patch: a single protected file gates
-    # the ENTIRE patch (deny applies nothing — see the helper's docstring).
-    protected_err = _check_protected_instruction_write(_paths_to_check, task_id)
+    # Bind any pre-approval to the complete proposed operation, not merely the
+    # protected filename.  This keeps a grant for one candidate revision from
+    # authorizing a later, broader patch to the same AGENTS.md.
+    if mode == "replace":
+        protected_intent = {
+            "old_string": old_string,
+            "new_string": new_string,
+            "replace_all": bool(replace_all),
+        }
+        protected_operation = "replace"
+    else:
+        protected_intent = patch
+        protected_operation = "patch"
+    protected_err = _check_protected_instruction_write(
+        _paths_to_check,
+        task_id,
+        operation=protected_operation,
+        intent=protected_intent,
+    )
     if protected_err:
         return tool_error(protected_err)
     approval_err = _check_approval_required_write(_paths_to_check, task_id)

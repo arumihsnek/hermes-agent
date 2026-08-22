@@ -239,6 +239,45 @@ def get_current_session_key(default: str = "default") -> str:
     return get_session_env("HERMES_SESSION_KEY", default)
 
 
+def grant_protected_instruction_write(**kwargs) -> str:
+    """Persist a scope-bound approval for a protected file write.
+
+    This is a trusted control-plane API, not a model-facing tool.  The lazy
+    import keeps the approval module's early import path cycle-free.
+    """
+    from tools.protected_write_approval import grant_protected_instruction_write as grant
+
+    return grant(**kwargs)
+
+
+def consume_protected_instruction_write(**kwargs) -> bool:
+    """Consume one exact-scope protected-write approval."""
+    from tools.protected_write_approval import consume_protected_instruction_write as consume
+
+    return consume(**kwargs)
+
+
+def protected_instruction_intent_digest(**kwargs) -> str:
+    """Build the exact proposed-change digest used by protected-write grants."""
+    from tools.protected_write_approval import protected_instruction_intent_digest as digest
+
+    return digest(**kwargs)
+
+
+def list_protected_instruction_approvals() -> list[dict]:
+    """Return durable protected-write approval records for audit tooling."""
+    from tools.protected_write_approval import list_protected_instruction_approvals as list_records
+
+    return list_records()
+
+
+def revoke_protected_instruction_write(approval_id: str, *, actor: str) -> bool:
+    """Revoke an unused protected-write approval."""
+    from tools.protected_write_approval import revoke_protected_instruction_write as revoke
+
+    return revoke(approval_id, actor=actor)
+
+
 def _get_session_platform() -> str:
     """Return the current gateway platform from contextvars/env fallback."""
     try:
