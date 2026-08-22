@@ -341,6 +341,7 @@ def _fire_dispatch_tick_hook(
             result.stale,
             result.timed_out,
             result.auto_blocked,
+            result.skill_quarantined,
             result.rate_limited,
             result.auto_assigned_default,
             result.respawn_guarded,
@@ -3474,6 +3475,28 @@ def create_task(
                 "(e.g. `blogwatcher`, `github-code-review`); toolsets are runtime "
                 "capabilities (e.g. `web`, `browser`, `terminal`)."
             )
+        # Role-as-skill guard (#kanban-skill-integrity-20260822): agents
+        # routinely echo the task's assignee back as a skill
+        # (`assignee="operator", skills=["operator"]`). A profile/role
+        # name is an execution lane, never a skill bundle; letting it
+        # through survives creation and then crashes every worker at
+        # bootstrap with "Unknown skill(s): operator" (Phase-S runs
+        # 948-952), burning retry budget on deterministic misconfiguration.
+        # Reject at the boundary with a typed, self-explanatory error.
+        if assignee:
+            _assignee_cf = str(assignee).casefold()
+            role_hits = [
+                name for name in cleaned if str(name).casefold() == _assignee_cf
+            ]
+            if role_hits:
+                raise ValueError(
+                    f"skills entry {role_hits[0]!r} is the task's assignee "
+                    f"(a profile/role), not a registered skill. Remove it "
+                    f"from `skills`: the worker already runs as profile "
+                    f"{assignee!r}. Pin capabilities with registered skill "
+                    f"names instead, or configure `toolsets:` in that "
+                    f"profile."
+                )
         skills_list = cleaned
 
     # Idempotency check — return the existing task instead of creating a
@@ -8572,6 +8595,12 @@ class DispatchResult:
     "task is genuinely stuck"."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
+    skill_quarantined: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, reason_code)`` pairs parked by the pre-spawn skills
+    gate this tick. Deterministic misconfiguration (role-as-skill,
+    unknown/disabled names): blocked with a typed event WITHOUT
+    consuming retry budget, instead of burning spawn attempts on a
+    worker that can never bootstrap (#kanban-skill-integrity-20260822)."""
     auto_blocked: list[str] = field(default_factory=list)
     """Task ids auto-blocked by the spawn-failure circuit breaker."""
     timed_out: list[str] = field(default_factory=list)
@@ -10556,7 +10585,7 @@ def _dispatch_once_locked(
             spawn_budget = 1
 
     ready_rows = conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, skills FROM tasks "
         "WHERE status = 'ready' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -10565,7 +10594,7 @@ def _dispatch_once_locked(
     review_rows = []
     if review_dispatch_enabled():
         review_rows = conn.execute(
-            "SELECT id, assignee FROM tasks "
+            "SELECT id, assignee, skills FROM tasks "
             "WHERE status = 'review' AND claim_lock IS NULL "
             "ORDER BY priority DESC, created_at ASC"
         ).fetchall()
@@ -10703,6 +10732,26 @@ def _dispatch_once_locked(
             # of human-pulled work.
             result.skipped_nonspawnable.append(row["id"])
             continue
+        # Skills preflight (#kanban-skill-integrity-20260822): a role or
+        # toolset name is not a skill. When the task's skills attachment
+        # cannot resolve against the real registry, quarantine it BEFORE
+        # claiming/spawning so the worker never boots just to die with
+        # "Unknown skill(s)" and burn the retry budget on a deterministic
+        # misconfiguration. Checked on the pre-claim row; runs once per
+        # task because quarantine flips status to 'blocked' (this SELECT
+        # only enumerates 'ready').
+        if not dry_run:
+            try:
+                row_skills = json.loads(row["skills"]) if row["skills"] else None
+                if not isinstance(row_skills, list):
+                    row_skills = None
+            except Exception:
+                row_skills = None
+            _valid_skills, _skill_reason = _resolve_worker_skills(row_skills)
+            if _skill_reason is not None:
+                _quarantine_task_invalid_skills(conn, row["id"], _skill_reason)
+                result.skill_quarantined.append((row["id"], _skill_reason))
+                continue
         # Per-profile concurrency cap (#21582): even if there's global
         # headroom, refuse to spawn for an assignee that's already at
         # its in-flight cap. Prevents one profile's local model / API
@@ -10851,6 +10900,25 @@ def _dispatch_once_locked(
         if profile_exists is not None and not profile_exists(row["assignee"]):
             result.skipped_nonspawnable.append(row["id"])
             continue
+        # Skills preflight (review lane): same contract as the ready lane.
+        # Review tasks also carry a force-loaded "sdlc-review" skill added
+        # at spawn time below; validate BOTH the task's stored attachment
+        # and that mandatory skill so a registry regression cannot put a
+        # reviewer into a crash loop.
+        if not dry_run:
+            try:
+                row_skills = json.loads(row["skills"]) if row["skills"] else None
+                if not isinstance(row_skills, list):
+                    row_skills = None
+            except Exception:
+                row_skills = None
+            _valid_skills, _skill_reason = _resolve_worker_skills(
+                [*(row_skills or []), "sdlc-review"]
+            )
+            if _skill_reason is not None:
+                _quarantine_task_invalid_skills(conn, row["id"], _skill_reason)
+                result.skill_quarantined.append((row["id"], _skill_reason))
+                continue
         if _per_profile_cap is not None:
             current = _per_profile_running.get(row["assignee"], 0)
             if current >= _per_profile_cap:
@@ -11226,6 +11294,192 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
         _retagged_workspace_roots.add(workspaces_root_path)
     except Exception as exc:
         _log.debug("kanban worker: legacy session retag skipped (%s)", exc)
+
+
+class TaskSkillQuarantine(Exception):
+    """Reserved marker for a future raise-based quarantine path.
+
+    NOT raised anywhere today: the live gate classifies via
+    ``_resolve_worker_skills()`` return tuples and parks cards through
+    ``_quarantine_task_invalid_skills()``. Deliberately not a
+    ValueError/TypeError subclass so that IF a caller ever opts into
+    raising it through ``_spawn``'s signature back-compat (which retries
+    spawn on those), the dedicated type still propagates cleanly instead
+    of double-spawning a worker.
+    """
+
+
+def _resolve_worker_skills(
+    skills: Optional[list],
+) -> tuple[Optional[list], Optional[str]]:
+    """Classify a task's ``skills`` attachment against the real registry.
+
+    Returns ``(valid_skills_or_None, reason_code_or_None)`` where
+    ``reason_code`` is ``None`` when the attachment is fully loadable,
+    ``"disabled_skill"`` when every name resolves but is config-disabled,
+    and ``"unknown_skill"`` when at least one name does not resolve at all
+    (mirroring the CLI preload contract in ``finalize_preloaded_skills``:
+    unknown names hard-fail even when mixed with valid ones, because a
+    partially-loaded specialist worker runs blind on its missing skill).
+    """
+    if not skills:
+        return None, None
+    try:
+        from tools.skills_tool import skill_view
+        from agent.skill_utils import (
+            get_disabled_skill_names,
+            normalize_skill_lookup_name,
+        )
+        # Empty-registry fail-open (#kanban-skill-integrity-20260822): an
+        # isolated environment (test fixtures with a bare tmp HERMES_HOME)
+        # resolves NOTHING, so gating there would quarantine every task.
+        # The gate only arms when the registry actually has content; a
+        # populated registry that lacks a requested name stays fail-closed
+        # below. Degraded mode (gate inert) beats wedging the lane.
+        try:
+            from tools.skills_tool import _skills_dir as _resolve_skills_dir
+            probe_dir = (
+                Path(_resolve_skills_dir())
+                if callable(_resolve_skills_dir)
+                else None
+            )
+            if probe_dir is None:
+                from tools.skills_tool import SKILLS_DIR as _fallback_dir
+                probe_dir = Path(_fallback_dir)
+            if not any(probe_dir.rglob("SKILL.md")):
+                _log.debug(
+                    "kanban skill preflight: empty registry at %s, gate inert",
+                    probe_dir,
+                )
+                return None, None
+        except Exception:
+            pass
+        try:
+            disabled = get_disabled_skill_names()
+        except Exception:
+            disabled = set()
+        valid: list[str] = []
+        unknown: list[str] = []
+        disabled_hits: list[str] = []
+        for raw in skills:
+            name = str(raw or "").strip()
+            if not name:
+                continue
+            # Disabled check FIRST: skill_view refuses disabled names too,
+            # so an after-load check would misreport them as unknown.
+            if name in disabled:
+                disabled_hits.append(name)
+                continue
+            loaded_name: Optional[str] = None
+            try:
+                payload = json.loads(
+                    skill_view(normalize_skill_lookup_name(name),
+                               preprocess=False)
+                )
+                if isinstance(payload, dict) and payload.get("success"):
+                    loaded_name = str(payload.get("name") or "")
+                    if loaded_name in disabled:
+                        disabled_hits.append(name)
+                        continue
+            except Exception:
+                loaded_name = None
+            if loaded_name is None:
+                unknown.append(name)
+            else:
+                valid.append(name)
+        if unknown:
+            return None, "unknown_skill"
+        if disabled_hits and not valid:
+            return None, "disabled_skill"
+        # Degrade like the CLI preload: keep the loadable subset when at
+        # least one requested skill is real (disabled ones are skipped).
+        return (valid or None), None
+    except Exception:
+        # Registry unavailable from the dispatcher process: fail OPEN so a
+        # telemetry hiccup can never wedge the whole board's dispatch lane.
+        _log.debug(
+            "kanban skill preflight: registry unavailable, allowing %r",
+            skills, exc_info=True,
+        )
+        return None, None
+
+
+def _quarantine_task_invalid_skills(
+    conn: sqlite3.Connection,
+    task_id: str,
+    reason_code: str,
+) -> bool:
+    """Park a deterministically-misconfigured task WITHOUT burning retries.
+
+    Releases any open claim/run bookkeeping (the caller checked before
+    claiming, so normally there is none), emits a typed
+    ``skill_quarantined`` event plus the canonical sticky ``blocked``
+    event, and leaves ``consecutive_failures`` untouched — retry budget
+    exists for flaky runtime failures, not for static misconfiguration
+    that fails identically on every attempt.
+
+    The sticky ``blocked`` event keeps ``recompute_ready`` from
+    auto-recovering the card back to ``ready`` on the next tick (same
+    contract as a worker-initiated ``kanban_block``, #28712); without
+    it the quarantine would flicker ready -> quarantined -> ready
+    every tick. An operator releases the card via
+    ``hermes kanban unblock`` after fixing the skills attachment.
+    """
+    now = int(time.time())
+    with write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', block_kind = 'capability', "
+            "claim_lock = NULL, worker_pid = NULL, current_run_id = NULL "
+            "WHERE id = ?",
+            (task_id,),
+        )
+        _end_run(conn, task_id, outcome="blocked",
+                 error=f"invalid_skills:{reason_code}")
+        # Canonical sticky-block marker (#28712): without this,
+        # recompute_ready would flip the card straight back to 'ready'
+        # on the next tick (non-sticky blocks auto-recover). Same
+        # release contract as a worker kanban_block:
+        # ``hermes kanban unblock <id>`` after fixing the skills
+        # attachment. Emitted in the SAME transaction as the quarantine
+        # so no tick can observe a non-sticky intermediate state.
+        conn.execute(
+            "INSERT INTO task_events(task_id, kind, payload, created_at) "
+            "VALUES (?, 'blocked', ?, ?)",
+            (
+                task_id,
+                json.dumps({
+                    "reason": f"invalid_skills:{reason_code}",
+                    "source": "dispatch_skill_preflight",
+                }, sort_keys=True),
+                now,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO task_events(task_id, kind, payload, created_at) "
+            "VALUES (?, 'skill_quarantined', ?, ?)",
+            (
+                task_id,
+                json.dumps({
+                    "reason": reason_code,
+                    "detail": (
+                        "every requested skill failed resolution"
+                        if reason_code == "unknown_skill"
+                        else "all requested skills are disabled by config"
+                    ),
+                    "remediation": (
+                        "fix the task's skills attachment (registered skill "
+                        "names only); roles/toolsets are not skills"
+                    ),
+                    "retry_budget_consumed": False,
+                }, sort_keys=True),
+                now,
+            ),
+        )
+    _log.warning(
+        "kanban dispatch: quarantined %s (invalid skills, reason=%s)",
+        task_id, reason_code,
+    )
+    return True
 
 
 def _default_spawn(
