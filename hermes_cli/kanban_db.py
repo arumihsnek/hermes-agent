@@ -99,7 +99,10 @@ _log = logging.getLogger(__name__)
 # Constants
 # ---------------------------------------------------------------------------
 
-VALID_STATUSES = {"triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived"}
+VALID_STATUSES = {
+    "triage", "todo", "scheduled", "ready", "running", "blocked",
+    "review", "done", "archived", "superseded",
+}
 VALID_INITIAL_STATUSES = {"running", "blocked"}
 
 # Typed block reasons. Distinguishes the two fundamentally different things a
@@ -1422,7 +1425,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- Explicit successor for an archived/superseded historical task.  The
+    -- dependency evaluator follows this pointer only through a typed,
+    -- accepted terminal outcome on the successor.
+    superseded_by       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -1430,6 +1437,21 @@ CREATE TABLE IF NOT EXISTS task_links (
     child_id   TEXT NOT NULL,
     PRIMARY KEY (parent_id, child_id)
 );
+
+CREATE TABLE IF NOT EXISTS task_dependency_gates (
+    parent_id TEXT NOT NULL,
+    child_id TEXT NOT NULL,
+    gate_type TEXT NOT NULL CHECK (gate_type IN ('outcome', 'authorization')),
+    accepted_values TEXT NOT NULL,
+    authorization_scope TEXT,
+    created_at INTEGER NOT NULL,
+    created_by TEXT,
+    updated_at INTEGER NOT NULL,
+    updated_by TEXT,
+    PRIMARY KEY (parent_id, child_id)
+);
+CREATE INDEX IF NOT EXISTS idx_dependency_gates_child
+    ON task_dependency_gates(child_id);
 
 CREATE TABLE IF NOT EXISTS task_comments (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1474,7 +1496,11 @@ CREATE TABLE IF NOT EXISTS task_runs (
     --          gave_up | reclaimed | (null while still running)
     summary             TEXT,
     metadata            TEXT,
-    error               TEXT
+    error               TEXT,
+    verdict             TEXT,
+    authorization_decision TEXT,
+    authorization_expires_at INTEGER,
+    authorization_scope TEXT
 );
 
 -- Files attached to a task (PDFs, images, source documents). The blob
@@ -2679,6 +2705,9 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             "block_recurrences INTEGER NOT NULL DEFAULT 0",
         )
 
+    if "superseded_by" not in cols:
+        _add_column_if_missing(conn, "tasks", "superseded_by", "superseded_by TEXT")
+
     # Indexes over additive ``tasks`` columns must be created after the
     # columns exist. Keeping them in SCHEMA_SQL breaks legacy boards: SQLite
     # parses each statement in ``executescript`` against the live schema, so a
@@ -2706,6 +2735,41 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_events_run "
         "ON task_events(run_id, id)"
+    )
+
+    run_table_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_runs'"
+    ).fetchone() is not None
+    run_cols = {row["name"] for row in conn.execute("PRAGMA table_info(task_runs)")} if run_table_exists else set()
+    if run_table_exists:
+        for name, definition in (
+            ("verdict", "verdict TEXT"),
+            ("authorization_decision", "authorization_decision TEXT"),
+            ("authorization_expires_at", "authorization_expires_at INTEGER"),
+            ("authorization_scope", "authorization_scope TEXT"),
+        ):
+            if name not in run_cols:
+                _add_column_if_missing(conn, "task_runs", name, definition)
+
+    # Explicit outcome-aware dependency policies are additive. Legacy links
+    # intentionally have no row and retain status-only semantics.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS task_dependency_gates (
+            parent_id TEXT NOT NULL,
+            child_id TEXT NOT NULL,
+            gate_type TEXT NOT NULL CHECK (gate_type IN ('outcome', 'authorization')),
+            accepted_values TEXT NOT NULL,
+            authorization_scope TEXT,
+            created_at INTEGER NOT NULL,
+            created_by TEXT,
+            updated_at INTEGER NOT NULL,
+            updated_by TEXT,
+            PRIMARY KEY (parent_id, child_id)
+        )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_dependency_gates_child "
+        "ON task_dependency_gates(child_id)"
     )
 
     notify_table_exists = conn.execute(
@@ -3168,6 +3232,7 @@ def create_task(
     tenant: Optional[str] = None,
     priority: int = 0,
     parents: Iterable[str] = (),
+    dependency_gates: Optional[Iterable[Mapping[str, Any]]] = None,
     triage: bool = False,
     idempotency_key: Optional[str] = None,
     max_runtime_seconds: Optional[int] = None,
@@ -3347,6 +3412,24 @@ def create_task(
                 project_repo = str(project_obj.primary_path)
 
     parents = tuple(p for p in parents if p)
+    gate_specs: list[dict[str, Any]] = []
+    for raw_gate in dependency_gates or ():
+        if not isinstance(raw_gate, Mapping):
+            raise ValueError("dependency_gates entries must be objects")
+        parent_id = str(raw_gate.get("parent_id") or "").strip()
+        gate_type = str(raw_gate.get("gate_type") or "").strip().lower()
+        if parent_id not in parents:
+            raise ValueError(f"dependency gate parent is not linked: {parent_id!r}")
+        if gate_type not in {"outcome", "authorization"}:
+            raise ValueError(f"invalid dependency gate type: {gate_type!r}")
+        accepted = normalize_gate_values(raw_gate.get("accepted_values") or ())
+        scope = raw_gate.get("authorization_scope")
+        if gate_type == "authorization" and scope is not None:
+            scope = str(scope).strip() or None
+        gate_specs.append({"parent_id": parent_id, "gate_type": gate_type,
+                           "accepted_values": accepted, "authorization_scope": scope})
+    if len({g["parent_id"] for g in gate_specs}) != len(gate_specs):
+        raise ValueError("only one dependency gate may be attached to an edge")
 
     # Normalise + validate skills: strip whitespace, drop empties, dedupe
     # (preserving order). Refuse commas inside a single name so we don't
@@ -3531,6 +3614,18 @@ def create_task(
                         "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
                         (pid, task_id),
                     )
+                for gate in gate_specs:
+                    conn.execute(
+                        "INSERT INTO task_dependency_gates "
+                        "(parent_id, child_id, gate_type, accepted_values, authorization_scope, "
+                        "created_at, created_by, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (gate["parent_id"], task_id, gate["gate_type"],
+                         json.dumps(list(gate["accepted_values"])), gate["authorization_scope"],
+                         now, created_by, now, created_by),
+                    )
+                if gate_specs and task_status == "ready" and not get_dispatch(conn, task_id).eligible:
+                    task_status = "todo"
+                    conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (task_id,))
                 # Notify-sub inheritance (ACK-edge: the originating channel
                 # still hears about a child that BLOCKs, not just the final
                 # fan-in) is handled by the single-owner helper below —
@@ -3826,7 +3921,8 @@ def set_reasoning_effort(
 # Links
 # ---------------------------------------------------------------------------
 
-def link_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
+def link_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str,
+               dependency_gate: Optional[Mapping[str, Any]] = None) -> None:
     if parent_id == child_id:
         raise ValueError("a task cannot depend on itself")
     with write_txn(conn):
@@ -3841,13 +3937,24 @@ def link_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
             "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
             (parent_id, child_id),
         )
-        # If child was ready but parent is not yet done, demote child to todo.
-        parent_status = conn.execute(
-            "SELECT status FROM tasks WHERE id = ?", (parent_id,)
-        ).fetchone()["status"]
-        if parent_status != "done":
+        if dependency_gate is not None:
+            gate_type = str(dependency_gate.get("gate_type") or "").strip().lower()
+            if gate_type not in {"outcome", "authorization"}:
+                raise ValueError(f"invalid dependency gate type: {gate_type!r}")
+            accepted = normalize_gate_values(dependency_gate.get("accepted_values") or ())
+            scope = dependency_gate.get("authorization_scope")
+            now = int(time.time())
             conn.execute(
-                "UPDATE tasks SET status = 'todo' WHERE id = ? AND status = 'ready'",
+                "INSERT INTO task_dependency_gates "
+                "(parent_id, child_id, gate_type, accepted_values, authorization_scope, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (parent_id, child_id, gate_type, json.dumps(list(accepted)), scope, now, now),
+            )
+        # Re-evaluate the edge under the shared evaluator. This also repairs
+        # a manually stale READY projection without granting a gate.
+        if not get_dispatch(conn, child_id).eligible:
+            conn.execute(
+                "UPDATE tasks SET status = 'todo' WHERE id = ? AND status IN ('ready', 'review')",
                 (child_id,),
             )
         _append_event(
@@ -4556,13 +4663,8 @@ def recompute_ready(
                 # legitimate exit (it emits ``"unblocked"`` which flips
                 # this predicate back).
                 continue
-            parents = conn.execute(
-                "SELECT t.status FROM tasks t "
-                "JOIN task_links l ON l.parent_id = t.id "
-                "WHERE l.child_id = ?",
-                (task_id,),
-            ).fetchall()
-            if all(p["status"] in ("done", "archived") for p in parents):
+            eligibility = get_dispatch(conn, task_id)
+            if eligibility.eligible:
                 resume_status = _resume_status_from_events(conn, task_id)
                 if cur_status == "blocked":
                     # Don't auto-recover tasks that have hit the
@@ -4604,14 +4706,13 @@ def recompute_ready(
 # ---------------------------------------------------------------------------
 
 def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Return whether every direct parent is terminal for dependency gating."""
-    return conn.execute(
-        "SELECT 1 FROM task_links l "
-        "JOIN tasks p ON p.id = l.parent_id "
-        "WHERE l.child_id = ? "
-        "AND p.status NOT IN ('done', 'archived') LIMIT 1",
-        (task_id,),
-    ).fetchone() is None
+    """Return whether all direct parent gates are satisfied.
+
+    Keep this compatibility helper on the canonical evaluator so callers that
+    predate outcome-aware gates cannot accidentally reintroduce a status-only
+    release boundary.
+    """
+    return get_dispatch(conn, task_id).eligible
 
 
 def claim_task(
@@ -4638,21 +4739,15 @@ def claim_task(
         # 'todo' here — recompute_ready will re-promote when the parents
         # actually finish. See RCA at
         # kanban/boards/cookai/workspaces/t_a6acd07d/root-cause.md.
-        undone = conn.execute(
-            "SELECT 1 FROM task_links l "
-            "JOIN tasks p ON p.id = l.parent_id "
-            "WHERE l.child_id = ? AND p.status NOT IN ('done', 'archived') LIMIT 1",
-            (task_id,),
-        ).fetchone()
-        if undone:
+        eligibility = get_dispatch(conn, task_id, now=now)
+        if not eligibility.eligible:
             conn.execute(
-                "UPDATE tasks SET status = 'todo' "
-                "WHERE id = ? AND status = 'ready'",
+                "UPDATE tasks SET status = 'todo' WHERE id = ? AND status = 'ready'",
                 (task_id,),
             )
             _append_event(
                 conn, task_id, "claim_rejected",
-                {"reason": "parents_not_done"},
+                {"reason": "dependency_gate", "failures": [f.to_dict() for f in eligibility.failures]},
             )
             return None
         # Defensive: if a prior run somehow leaked (invariant violation from
@@ -4845,6 +4940,12 @@ def _retry_status_for_run(
             (task_id,),
         ).fetchone()
         run_id = row["current_run_id"] if row else None
+    # Recovery/requeue is itself a release boundary.  Never restore a
+    # running task directly to ready/review when an explicit dependency gate
+    # is currently unsatisfied; leave it in todo for a later recomputation.
+    eligibility = get_dispatch(conn, task_id)
+    if not eligibility.eligible:
+        return "todo"
     if run_id is None:
         return "ready"
     event = conn.execute(
@@ -5356,6 +5457,8 @@ def complete_task(
     result: Optional[str] = None,
     summary: Optional[str] = None,
     metadata: Optional[dict] = None,
+    verdict: Optional[str] = None,
+    authorization: Optional[Mapping[str, Any]] = None,
     created_cards: Optional[Iterable[str]] = None,
     expected_run_id: Optional[int] = None,
     fire_lifecycle_hook: bool = True,
@@ -5428,6 +5531,18 @@ def complete_task(
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
     )
+    if verdict is None and isinstance(metadata, dict) and isinstance(metadata.get("verdict"), str):
+        verdict = metadata["verdict"]
+    if verdict is not None:
+        verdict = normalize_gate_values([verdict])[0]
+    auth_decision = auth_expires = auth_scope = None
+    if authorization is not None:
+        if not isinstance(authorization, Mapping):
+            raise ValueError("authorization must be an object")
+        auth_decision = normalize_gate_values([authorization.get("decision")])[0]
+        auth_expires = int(authorization.get("expires_at")) if authorization.get("expires_at") is not None else None
+        auth_scope = authorization.get("scope")
+
     with write_txn(conn):
         # Parent completion is a hard invariant even for direct human review
         # approval. A parent may have been reopened after this task entered
@@ -5435,10 +5550,12 @@ def complete_task(
         if not _parents_satisfied(conn, task_id):
             return False
         prior = conn.execute(
-            "SELECT status FROM tasks WHERE id = ?",
+            "SELECT status, current_run_id, claim_lock FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         prior_status = prior["status"] if prior else None
+        actual_run_id = prior["current_run_id"] if prior else None
+        actual_claim_lock = prior["claim_lock"] if prior else None
         if expected_run_id is None:
             cur = conn.execute(
                 """
@@ -5457,6 +5574,38 @@ def complete_task(
                 (result, now, task_id),
             )
         else:
+            # Protocol-violation recovery: a task that suffered a clean-exit
+            # protocol violation gets re-claimed with a NEW run_id, but the
+            # worker's env may still carry the OLD run_id. If the expected
+            # run_id was claimed by the same claimer who owns the task now,
+            # honor the completion against the ACTUAL current_run_id.
+            effective_run_id = int(expected_run_id)
+            if actual_run_id is not None and actual_run_id != effective_run_id:
+                # Query the expected run to check if it's already ended.
+                # If the expected run has an outcome (already closed by
+                # detect_crashed_workers / _end_run), its claim_lock was
+                # cleared to NULL. In that case, the worker is legitimately
+                # trying to complete the NEW run but has the OLD run_id in
+                # its environment — honor the completion against the actual
+                # current_run_id.
+                expected_run = conn.execute(
+                    "SELECT claim_lock, outcome, ended_at FROM task_runs WHERE id = ? AND task_id = ?",
+                    (effective_run_id, task_id),
+                ).fetchone()
+                expected_run_claimer = expected_run["claim_lock"] if expected_run else None
+                expected_run_ended = expected_run and (expected_run["outcome"] is not None or expected_run["ended_at"] is not None)
+
+                if expected_run_ended:
+                    # The expected run is already closed (protocol violation was handled).
+                    # The worker has the old run_id in its env but is trying to
+                    # complete the new run. Honor the completion against the
+                    # actual current_run_id.
+                    effective_run_id = actual_run_id
+                elif expected_run_claimer and expected_run_claimer == actual_claim_lock:
+                    # The expected run is still open and claimed by the same
+                    # claimer — this is a normal retry, not a protocol violation
+                    # recovery. Use the actual run_id.
+                    effective_run_id = actual_run_id
             cur = conn.execute(
                 """
                 UPDATE tasks
@@ -5472,7 +5621,7 @@ def complete_task(
                    AND status IN ('running', 'ready', 'blocked', 'review')
                    AND current_run_id = ?
                 """,
-                (result, now, task_id, int(expected_run_id)),
+                (result, now, task_id, effective_run_id),
             )
         if cur.rowcount != 1:
             return False
@@ -5514,6 +5663,14 @@ def complete_task(
                 outcome="completed",
                 summary=synth_summary,
                 metadata=synth_metadata,
+            )
+        if run_id is not None and any(value is not None for value in (verdict, auth_decision, auth_expires, auth_scope)):
+            conn.execute(
+                "UPDATE task_runs SET verdict = COALESCE(?, verdict), "
+                "authorization_decision = COALESCE(?, authorization_decision), "
+                "authorization_expires_at = COALESCE(?, authorization_expires_at), "
+                "authorization_scope = COALESCE(?, authorization_scope) WHERE id = ?",
+                (verdict, auth_decision, auth_expires, auth_scope, int(run_id)),
             )
         # Carry the handoff summary in the event payload so gateway
         # notifiers and dashboard WS consumers can render it without a
@@ -5593,7 +5750,232 @@ def complete_task(
 
 
 # ---------------------------------------------------------------------------
-# Workspace / tmux cleanup
+# Outcome-aware dependency eligibility
+# ---------------------------------------------------------------------------
+
+_GATE_VALUE_RE = re.compile(r"^[A-Z][A-Z0-9_-]{0,31}$")
+
+
+@dataclass(frozen=True)
+class DependencyGateFailure:
+    code: str
+    child_id: str
+    parent_id: str
+    gate_type: str
+    required_values: tuple[str, ...] = ()
+    observed_status: Optional[str] = None
+    observed_run_id: Optional[int] = None
+    observed_outcome: Optional[str] = None
+    observed_verdict: Optional[str] = None
+    observed_authorization: Optional[str] = None
+    observed_expires_at: Optional[int] = None
+    authorization_scope: Optional[str] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "child_id": self.child_id,
+            "parent_id": self.parent_id,
+            "gate_type": self.gate_type,
+            "required_values": list(self.required_values),
+            "observed_status": self.observed_status,
+            "observed_run_id": self.observed_run_id,
+            "observed_outcome": self.observed_outcome,
+            "observed_verdict": self.observed_verdict,
+            "observed_authorization": self.observed_authorization,
+            "observed_expires_at": self.observed_expires_at,
+            "authorization_scope": self.authorization_scope,
+        }
+
+
+@dataclass(frozen=True)
+class DispatchEligibility:
+    task_id: str
+    eligible: bool
+    failures: tuple[DependencyGateFailure, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "eligible": self.eligible,
+            "failures": [failure.to_dict() for failure in self.failures],
+        }
+
+
+def normalize_gate_values(values: Iterable[str]) -> tuple[str, ...]:
+    if isinstance(values, str) or not values:
+        raise ValueError("accepted_values must be a non-empty iterable")
+    normalized = set()
+    for value in values:
+        token = str(value).strip().upper()
+        if not _GATE_VALUE_RE.fullmatch(token):
+            raise ValueError(f"invalid gate value: {value!r}")
+        normalized.add(token)
+    if not normalized:
+        raise ValueError("accepted_values must contain a value")
+    return tuple(sorted(normalized))
+
+
+def _row_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {key: row[key] for key in row.keys()}
+
+
+def _latest_terminal_run(conn: sqlite3.Connection, task_id: str) -> Optional[dict[str, Any]]:
+    row = conn.execute(
+        "SELECT * FROM task_runs WHERE task_id = ? "
+        "AND ended_at IS NOT NULL AND outcome IS NOT NULL "
+        # ``id`` is the monotonic run-generation authority.  End timestamps
+        # can be skewed by delayed cleanup, so they must only break ties.
+        "ORDER BY id DESC, ended_at DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return _row_dict(row) if row is not None else None
+
+
+def _gate_failure(*, code: str, child_id: str, parent_id: str, gate_type: str,
+                  required: tuple[str, ...], status: Optional[str],
+                  run: Optional[dict[str, Any]] = None,
+                  scope: Optional[str] = None, auth: Optional[str] = None,
+                  expires: Optional[int] = None) -> DependencyGateFailure:
+    return DependencyGateFailure(
+        code=code, child_id=child_id, parent_id=parent_id, gate_type=gate_type,
+        required_values=required, observed_status=status,
+        observed_run_id=run.get("id") if run else None,
+        observed_outcome=run.get("outcome") if run else None,
+        observed_verdict=run.get("verdict") if run else None,
+        observed_authorization=auth if auth is not None else (run.get("authorization_decision") if run else None),
+        observed_expires_at=expires if expires is not None else (run.get("authorization_expires_at") if run else None),
+        authorization_scope=scope,
+    )
+
+
+def _evaluate_dependency_gate(conn: sqlite3.Connection, *, parent_id: str,
+                              child_id: str, gate_type: str,
+                              required: tuple[str, ...],
+                              authorization_scope: Optional[str], now: int,
+                              _resolution_depth: int = 0) -> Optional[DependencyGateFailure]:
+    if _resolution_depth > 8:
+        return _gate_failure(code="replacement_cycle", child_id=child_id,
+                             parent_id=parent_id, gate_type=gate_type,
+                             required=required, status=None)
+    task = conn.execute("SELECT status FROM tasks WHERE id = ?", (parent_id,)).fetchone()
+    status = task["status"] if task else None
+    if task is None:
+        return _gate_failure(code="parent_not_found", child_id=child_id, parent_id=parent_id,
+                             gate_type=gate_type, required=required, status=None)
+    if status not in ("done", "archived", "superseded"):
+        return _gate_failure(code="parent_not_terminal", child_id=child_id, parent_id=parent_id,
+                             gate_type=gate_type, required=required, status=status)
+    # Archived and superseded tasks are historical records, not successful
+    # dependency evidence.  A recovery/supersession mapping is explicit only
+    # when ``superseded_by`` is populated; follow it through the same gate,
+    # requiring ACCEPT for an old status-only edge.  This preserves old link
+    # rows and their evidence while preventing status-only release.
+    if status in ("archived", "superseded"):
+        replacement = conn.execute(
+            "SELECT superseded_by FROM tasks WHERE id = ?", (parent_id,)
+        ).fetchone()["superseded_by"]
+        if not replacement:
+            code = (
+                "superseded_without_replacement"
+                if status == "superseded"
+                else "parent_archived_unsatisfied"
+            )
+            return _gate_failure(code=code, child_id=child_id, parent_id=parent_id,
+                                 gate_type=gate_type, required=required, status=status)
+        if replacement == parent_id:
+            return _gate_failure(code="replacement_cycle", child_id=child_id,
+                                 parent_id=parent_id, gate_type=gate_type,
+                                 required=required, status=status)
+        replacement_gate = gate_type if gate_type != "legacy_status" else "outcome"
+        replacement_required = required or ("ACCEPT",)
+        return _evaluate_dependency_gate(
+            conn, parent_id=replacement, child_id=child_id,
+            gate_type=replacement_gate, required=replacement_required,
+            authorization_scope=authorization_scope, now=now,
+            _resolution_depth=_resolution_depth + 1,
+        )
+    if gate_type == "legacy_status":
+        return None
+    run = _latest_terminal_run(conn, parent_id)
+    if run is None or run.get("outcome") != "completed":
+        return _gate_failure(code="parent_terminal_outcome_not_completed", child_id=child_id,
+                             parent_id=parent_id, gate_type=gate_type, required=required,
+                             status=status, run=run, scope=authorization_scope)
+    if gate_type == "outcome":
+        verdict = run.get("verdict")
+        # Exact-key compatibility for legacy rows; never inspect prose.
+        if verdict is None and run.get("metadata"):
+            try:
+                metadata = json.loads(run["metadata"])
+                if isinstance(metadata, dict) and isinstance(metadata.get("verdict"), str):
+                    verdict = metadata["verdict"].strip().upper()
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+        if verdict is None:
+            return _gate_failure(code="parent_verdict_missing", child_id=child_id, parent_id=parent_id,
+                                 gate_type=gate_type, required=required, status=status, run=run)
+        if verdict not in required:
+            return _gate_failure(code="parent_verdict_not_accepted", child_id=child_id, parent_id=parent_id,
+                                 gate_type=gate_type, required=required, status=status,
+                                 run={**run, "verdict": verdict})
+        return None
+    if gate_type == "authorization":
+        auth = run.get("authorization_decision")
+        if auth is None:
+            return _gate_failure(code="authorization_missing", child_id=child_id, parent_id=parent_id,
+                                 gate_type=gate_type, required=required, status=status, run=run,
+                                 scope=authorization_scope)
+        if auth not in required:
+            return _gate_failure(code="authorization_not_accepted", child_id=child_id, parent_id=parent_id,
+                                 gate_type=gate_type, required=required, status=status, run=run,
+                                 scope=authorization_scope, auth=auth)
+        expires = run.get("authorization_expires_at")
+        if expires is None or int(expires) <= now:
+            return _gate_failure(code="authorization_expired", child_id=child_id, parent_id=parent_id,
+                                 gate_type=gate_type, required=required, status=status, run=run,
+                                 scope=authorization_scope, auth=auth, expires=expires)
+        if authorization_scope is not None and run.get("authorization_scope") != authorization_scope:
+            return _gate_failure(code="authorization_scope_mismatch", child_id=child_id, parent_id=parent_id,
+                                 gate_type=gate_type, required=required, status=status, run=run,
+                                 scope=authorization_scope, auth=auth, expires=expires)
+        return None
+    return _gate_failure(code="malformed_gate", child_id=child_id, parent_id=parent_id,
+                         gate_type=gate_type, required=required, status=status, run=run)
+
+
+def get_dispatch(conn: sqlite3.Connection, task_id: str, *, now: Optional[int] = None) -> DispatchEligibility:
+    now = int(time.time()) if now is None else int(now)
+    failures: list[DependencyGateFailure] = []
+    rows = conn.execute(
+        "SELECT l.parent_id, g.gate_type, g.accepted_values, g.authorization_scope "
+        "FROM task_links l LEFT JOIN task_dependency_gates g "
+        "ON g.parent_id = l.parent_id AND g.child_id = l.child_id "
+        "WHERE l.child_id = ? ORDER BY l.parent_id",
+        (task_id,),
+    ).fetchall()
+    for row in rows:
+        gate_type = row["gate_type"] or "legacy_status"
+        required: tuple[str, ...] = ()
+        if gate_type != "legacy_status":
+            try:
+                parsed = json.loads(row["accepted_values"] or "null")
+                required = normalize_gate_values(parsed)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                failures.append(_gate_failure(code="malformed_gate", child_id=task_id,
+                    parent_id=row["parent_id"], gate_type=gate_type, required=(), status=None,
+                    scope=row["authorization_scope"]))
+                continue
+        failure = _evaluate_dependency_gate(conn, parent_id=row["parent_id"], child_id=task_id,
+            gate_type=gate_type, required=required, authorization_scope=row["authorization_scope"], now=now)
+        if failure is not None:
+            failures.append(failure)
+    failures.sort(key=lambda item: (item.parent_id, item.gate_type, item.code))
+    return DispatchEligibility(task_id=task_id, eligible=not failures, failures=tuple(failures))
+
+
+# ---------------------------------------------------------------------------
+# Ready recomputation
 # ---------------------------------------------------------------------------
 
 
@@ -5880,19 +6262,20 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
 
     Called from :func:`complete_task` after the DB transaction commits.
     Best-effort — any error is swallowed so cleanup never blocks task completion.
-    Only ``scratch`` workspaces are removed; ``worktree`` and ``dir`` workspaces
-    are intentionally preserved.
+    ``scratch`` workspaces are removed; ``worktree`` workspaces are removed only
+    when provably free of work (clean tree, every commit reachable from a
+    remote-tracking ref); ``dir`` workspaces are intentionally preserved.
     """
     try:
         row = conn.execute(
-            "SELECT workspace_kind, workspace_path FROM tasks WHERE id = ?",
+            "SELECT workspace_kind, workspace_path, branch_name FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         if not row:
             return
         kind: Optional[str] = row["workspace_kind"]
         path: Optional[str] = row["workspace_path"]
-        if kind != "scratch" or not path:
+        if kind not in ("scratch", "worktree") or not path:
             # This task's own workspace isn't a removable scratch dir, but its
             # completion may still unblock a deferred parent scratch cleanup
             # (e.g. a 'dir' child whose scratch parent was waiting on it). #33774
@@ -5900,7 +6283,7 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
             return
         # Check if this task has children that still need the workspace.
         # If any child is not yet done/archived, defer cleanup so the
-        # child can read handoff artifacts from the scratch dir (#33774).
+        # child can read handoff artifacts from the workspace (#33774).
         _active_children = conn.execute(
             "SELECT 1 FROM task_links l "
             "JOIN tasks t ON t.id = l.child_id "
@@ -5910,10 +6293,18 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
         ).fetchone()
         if _active_children:
             _log.debug(
-                "Deferring scratch workspace cleanup for task %s: "
+                "Deferring %s workspace cleanup for task %s: "
                 "active children still need workspace at %s",
-                task_id, path,
+                kind, task_id, path,
             )
+            return
+        if kind == "worktree":
+            # Kill the (dead) tmux worker session BEFORE removing the
+            # worktree so a lingering worker never has its cwd deleted out
+            # from under it. Both steps stay best-effort.
+            _cleanup_worker_tmux(conn, task_id)
+            _cleanup_worktree_workspace(task_id, path, row["branch_name"])
+            _try_cleanup_parent_workspaces(conn, task_id)
             return
         import shutil
         wp = Path(path)
@@ -5944,6 +6335,69 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
         pass  # best-effort — never block completion
 
 
+def _cleanup_worktree_workspace(
+    task_id: str, path: str, branch_name: Optional[str] = None
+) -> None:
+    """Remove a finished task's linked git worktree when it holds no work.
+
+    Mirrors the safety judgment of the CLI startup pruner
+    (``cli._prune_stale_worktrees``): removal requires a clean working tree
+    AND every commit reachable from a remote-tracking ref. Any doubt — dirty
+    files, unpushed commits, unresolvable repo, failing git — preserves the
+    worktree. The task's auto-generated ``wt/<task-id>`` branch is deleted
+    with it; custom branches are kept. Best-effort like the scratch path.
+    """
+    try:
+        from cli import _worktree_has_unpushed_commits, _worktree_is_dirty
+    except Exception:
+        return  # CLI safety predicates unavailable — preserve
+    try:
+        wp = Path(path).expanduser()
+        if not wp.is_dir():
+            return
+        common = _git_common_dir(wp)
+        if common is None or common.name != ".git":
+            return  # not a linked worktree of a normal repo — never guess
+        repo_root = common.parent
+        if wp.resolve(strict=False) == repo_root.resolve(strict=False):
+            return  # never remove the main checkout
+        if _worktree_is_dirty(str(wp)) or _worktree_has_unpushed_commits(str(wp)):
+            _log.info(
+                "Preserving worktree for task %s: dirty or unpushed work at %s",
+                task_id, wp,
+            )
+            return
+        # No --force: the dirty/unpushed checks above run before removal, so
+        # git's own dirty guard re-verifies at removal time. If the tree
+        # became dirty between our check and the removal (TOCTOU), removal
+        # fails safe and the worktree is preserved.
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "remove", str(wp)],
+            capture_output=True,
+            text=True, encoding='utf-8', errors='replace',
+            timeout=60,
+            check=False,
+        )
+        if result.returncode != 0:
+            _log.warning(
+                "git worktree remove failed for task %s at %s: %s",
+                task_id, wp, (result.stderr or result.stdout or "").strip(),
+            )
+            return
+        _log.debug("Removed worktree workspace: %s", wp)
+        branch = (branch_name or "").strip() or f"wt/{task_id}"
+        if branch.startswith("wt/"):
+            subprocess.run(
+                ["git", "-C", str(repo_root), "branch", "-D", branch],
+                capture_output=True,
+                text=True, encoding='utf-8', errors='replace',
+                timeout=30,
+                check=False,
+            )
+    except Exception:
+        pass  # best-effort — never block completion
+
+
 def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> None:
     """Clean up parent scratch workspaces now that *task_id* completed.
 
@@ -5959,10 +6413,14 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
         ).fetchall()
         for (parent_id,) in parents:
             row = conn.execute(
-                "SELECT workspace_kind, workspace_path FROM tasks WHERE id = ?",
+                "SELECT workspace_kind, workspace_path, branch_name FROM tasks WHERE id = ?",
                 (parent_id,),
             ).fetchone()
-            if not row or row["workspace_kind"] != "scratch" or not row["workspace_path"]:
+            if (
+                not row
+                or row["workspace_kind"] not in ("scratch", "worktree")
+                or not row["workspace_path"]
+            ):
                 continue
             # Check if ALL children of this parent are terminal
             active = conn.execute(
@@ -5975,6 +6433,11 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
             if active:
                 continue  # still has active children
             # All children done — safe to clean up parent workspace
+            if row["workspace_kind"] == "worktree":
+                _cleanup_worktree_workspace(
+                    parent_id, row["workspace_path"], row["branch_name"]
+                )
+                continue
             import shutil
             wp = Path(row["workspace_path"])
             if wp.is_dir() and _is_managed_scratch_path(wp):
@@ -6701,10 +7164,20 @@ def promote_task(
     Mirrors the automatic promotion done by ``recompute_ready`` but
     drives it from a deliberate operator action with an audit-trail
     entry. Refuses to promote if any parent dep is not in a terminal
-    state (`done`/`archived`) unless ``force=True``. Does NOT change
-    assignee or claim state. Returns ``(True, None)`` on success and
-    ``(False, reason)`` if refused. ``dry_run=True`` validates the
-    promotion would succeed without mutating state.
+    state (`done`/`archived`) unless ``force=True``.
+
+    The canonical outcome-aware gate (:func:`get_dispatch`) is ALWAYS
+    consulted — even when ``force=True``. ``force`` bypasses only the
+    structural parent-not-terminal check (so an operator can force-promote
+    a task whose parents are still `running`), but it does NOT bypass the
+    outcome-aware verdict: a parent marked `done` with a verdict of
+    `NO-GO` or `NEEDS_CHANGES` still blocks the child. This preserves the
+    fail-closed invariant across all promotion surfaces.
+
+    Does NOT change assignee or claim state. Returns ``(True, None)`` on
+    success and ``(False, reason)`` if refused.
+    ``dry_run=True`` validates the promotion would succeed without
+    mutating state.
     """
     row = conn.execute(
         "SELECT status FROM tasks WHERE id = ?", (task_id,)
@@ -6719,21 +7192,28 @@ def promote_task(
             f"'todo' or 'blocked'"
         )
 
-    if not force:
-        parents = conn.execute(
-            "SELECT t.id, t.status FROM tasks t "
-            "JOIN task_links l ON l.parent_id = t.id "
-            "WHERE l.child_id = ?",
-            (task_id,),
-        ).fetchall()
-        unsatisfied = [
-            p["id"] for p in parents
-            if p["status"] not in ("done", "archived")
+    # Canonical fail-closed gate: always evaluate outcome-aware dependency gates.
+    # Even force=True cannot bypass a parent verdict of NO-GO / NEEDS_CHANGES
+    # or any other gate failure — it only bypasses the structural
+    # "parent not yet terminal" check. See RCA in t_fc541b39.
+    eligibility = get_dispatch(conn, task_id)
+    if not eligibility.eligible:
+        # If force is set, allow only the "parent_not_terminal" failures
+        # (structural) to be overridden — never outcome/authorization/expiry
+        # failures. This is the single fail-closed enforcement point shared
+        # with claim_task and recompute_ready.
+        overrideable = [
+            f
+            for f in eligibility.failures
+            if f.code == "parent_not_terminal"
         ]
-        if unsatisfied:
+        if not force or len(overrideable) != len(eligibility.failures):
+            failure = eligibility.failures[0]
             return False, (
-                f"unsatisfied parent dependencies: "
-                f"{', '.join(unsatisfied)} (use --force to override)"
+                f"dependency gate not satisfied: {failure.code} "
+                f"(parent={failure.parent_id}, gate_type={failure.gate_type}, "
+                f"observed_verdict={failure.observed_verdict}, "
+                f"required_values={list(failure.required_values)})"
             )
 
     if dry_run:
@@ -6795,15 +7275,24 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     task waits in ``todo`` until ``recompute_ready`` picks it up. RCA: Bug 2 at
     kanban/boards/cookai/workspaces/t_a6acd07d/root-cause.md. Kept in one place
     so the two transitions can't drift.
+
+    Uses the canonical :func:`get_dispatch` evaluator so that outcome-aware
+    gates (e.g. a parent done with verdict ``NO-GO``) are also respected —
+    a child must not land in ``ready`` when its parent's outcome verdict is
+    not accepted. ``get_dispatch`` is fail-closed: any gate failure returns
+    ``'todo'`` so the child waits for manual intervention or a parent fix.
     """
-    undone_parents = conn.execute(
-        "SELECT 1 FROM task_links l "
-        "JOIN tasks p ON p.id = l.parent_id "
-        "WHERE l.child_id = ? "
-        "AND p.status NOT IN ('done', 'archived') LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    return "todo" if undone_parents else "ready"
+    if not _parents_satisfied(conn, task_id):
+        return "todo"
+    # Outcome-aware gate: even if all parents are terminal-status, a parent
+    # marked done with a NO-GO / NEEDS_CHANGES verdict must still block.
+    eligibility = get_dispatch(conn, task_id)
+    if not eligibility.eligible:
+        # If the only failures are parent_not_terminal, _parents_satisfied
+        # above already caught them — so any remaining failure is an
+        # outcome/authorization/expiry edge that must block promotion.
+        return "todo"
+    return "ready"
 
 
 def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -7429,6 +7918,119 @@ def decompose_triage_task(
     return child_ids
 
 
+def supersede_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    replacement_task_id: str,
+    *,
+    actor: str = "system",
+) -> bool:
+    """Record an explicit successor without rewriting historical edges.
+
+    The old task remains visible as ``superseded`` and its dependency links are
+    retained.  Dispatch follows ``superseded_by`` only after the successor
+    produces a typed terminal ``ACCEPT`` for legacy edges (or satisfies the
+    existing typed gate).
+    """
+    if task_id == replacement_task_id:
+        raise ValueError("a task cannot supersede itself")
+    with write_txn(conn):
+        old = conn.execute(
+            "SELECT id, status FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        replacement = conn.execute(
+            "SELECT id FROM tasks WHERE id = ?", (replacement_task_id,)
+        ).fetchone()
+        if old is None or replacement is None:
+            return False
+        conn.execute(
+            "UPDATE tasks SET status = 'superseded', superseded_by = ?, "
+            "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL "
+            "WHERE id = ?",
+            (replacement_task_id, task_id),
+        )
+        _append_event(
+            conn, task_id, "superseded",
+            {"replacement_task_id": replacement_task_id, "actor": actor},
+        )
+    recompute_ready(conn)
+    return True
+
+
+def resolve_archived_parent(
+    conn: sqlite3.Connection,
+    archived_task_id: str,
+    replacement_task_id: str,
+    *,
+    actor: str = "system",
+) -> bool:
+    """Attach an explicit successor to an archived historical task.
+
+    This is intentionally separate from :func:`archive_task`: archiving alone
+    never releases a dependency.  The link and archived evidence remain
+    unchanged, while the evaluator can require ACCEPT from the successor.
+    """
+    if archived_task_id == replacement_task_id:
+        raise ValueError("an archived task cannot resolve to itself")
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (archived_task_id,)
+        ).fetchone()
+        replacement = conn.execute(
+            "SELECT id FROM tasks WHERE id = ?", (replacement_task_id,)
+        ).fetchone()
+        if row is None or row["status"] != "archived" or replacement is None:
+            return False
+        conn.execute(
+            "UPDATE tasks SET superseded_by = ? WHERE id = ?",
+            (replacement_task_id, archived_task_id),
+        )
+        _append_event(
+            conn, archived_task_id, "archive_resolution",
+            {"replacement_task_id": replacement_task_id, "actor": actor},
+        )
+    recompute_ready(conn)
+    return True
+
+
+def cleanup_synthetic_fixtures(
+    conn: sqlite3.Connection,
+    *,
+    fixture_context: bool = False,
+    tenant: str = "pf",
+) -> list[str]:
+    """Archive graph-isolated synthetic fixtures on production boards.
+
+    Fixture tests must use a disposable board or pass ``fixture_context=True``.
+    On a canonical board, only the narrow, ownerless legacy fixture signature is
+    selected and native ``archive_task`` semantics preserve its audit history.
+    """
+    if fixture_context:
+        return []
+    rows = conn.execute(
+        """
+        SELECT t.id
+        FROM tasks t
+        WHERE t.tenant = ?
+          AND t.created_by IS NULL
+          AND COALESCE(t.assignee, '') = ''
+          AND lower(trim(t.title)) IN ('child task', 'child for recovery')
+          AND t.status NOT IN ('archived', 'superseded', 'done')
+          AND NOT EXISTS (
+              SELECT 1 FROM task_links l
+              WHERE l.parent_id = t.id OR l.child_id = t.id
+          )
+        ORDER BY t.id
+        """,
+        (tenant,),
+    ).fetchall()
+    archived: list[str] = []
+    for row in rows:
+        if archive_task(conn, row["id"]):
+            archived.append(row["id"])
+    return archived
+
+
 def archive_task(conn: sqlite3.Connection, task_id: str) -> bool:
     with write_txn(conn):
         cur = conn.execute(
@@ -7452,6 +8054,9 @@ def archive_task(conn: sqlite3.Connection, task_id: str) -> bool:
     # Promote newly-unblocked dependents immediately instead of waiting
     # for a later dispatcher tick.
     recompute_ready(conn)
+    # Reap the workspace on archive too — tasks archived without ever
+    # completing previously kept their scratch dir / worktree forever.
+    _cleanup_workspace(conn, task_id)
     return True
 
 
@@ -7991,6 +8596,13 @@ class DispatchResult:
     DB writes this tick — the lock holder is making progress on the same
     board. This is the steady-state signal that a single-writer guard is
     actively preventing two dispatchers from racing on ``kanban.db``."""
+    memory_pressure: Optional[str] = None
+    """System memory pressure observed at spawn time when the memory guard
+    restricted this tick (OOF-30/OOF-77): ``"critical"`` — no new workers
+    were spawned this tick; ``"elevated"`` — at most one new worker was
+    spawned. ``None`` when memory was fine/unknown and the guard imposed
+    no restriction. Reclaim/promotion bookkeeping still ran either way;
+    deferred tasks stay queued for the next tick."""
 
 
 # Bounded registry of recently-reaped worker child exits, populated by the
@@ -8120,22 +8732,9 @@ def _pid_alive(pid: Optional[int]) -> bool:
     """
     if not pid or pid <= 0:
         return False
-    try:
-        from gateway.status import _pid_exists
-        _gateway_pid_exists = _pid_exists
-    except (ImportError, ModuleNotFoundError):
-        # The MCP server's venv may lack gateway transitive deps (e.g.
-        # PyYAML).  Fall back to POSIX kill(0) which is sufficient for
-        # liveness without the gateway's richer zombie/process-state
-        # probing.
-        _gateway_pid_exists = None
-    if _gateway_pid_exists is not None and not _gateway_pid_exists(int(pid)):
+    from gateway.status import _pid_exists
+    if not _pid_exists(int(pid)):
         return False
-    if _gateway_pid_exists is None:
-        try:
-            os.kill(int(pid), 0)
-        except (OSError, ProcessLookupError):
-            return False
     # Still here → process exists. Check for zombie on platforms
     # where we have a cheap, deterministic process-state probe.
     if sys.platform == "linux":
@@ -8642,13 +9241,14 @@ def reconcile_orphaned_running(
             )
             continue
         with write_txn(conn):
+            retry_status = _retry_status_for_run(conn, tid)
             cur = conn.execute(
-                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+                "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, "
                 "last_heartbeat_at = NULL "
                 "WHERE id = ? AND status = 'running' "
                 "  AND claim_lock IS ? AND claim_expires IS ?",
-                (tid, row["claim_lock"], row["claim_expires"]),
+                (retry_status, tid, row["claim_lock"], row["claim_expires"]),
             )
             if cur.rowcount != 1:
                 continue
@@ -9532,6 +10132,201 @@ def review_dispatch_enabled() -> bool:
         return True
 
 
+# ---------------------------------------------------------------------------
+# Memory-aware dispatch guard (OOF-30 / OOF-77)
+#
+# Two production incidents ("larrikin-lollies", "synclare-task-manager")
+# followed the same shape: no ``kanban.max_in_progress`` configured, a busy
+# board, and a 1 GiB VM — the dispatcher fanned out 26-31 concurrent workers,
+# the host went into swap-thrash/OOM, and the dashboard (and everything else
+# on the machine) became unreachable. Two complementary safeguards:
+#
+#   1. A memory-DERIVED default concurrency cap when the operator never set
+#      ``kanban.max_in_progress`` (``resolve_max_in_progress``) — sized from
+#      MemTotal so a 1 GiB VM defaults to 2 workers, not unlimited.
+#   2. A live memory-PRESSURE guard inside the dispatch tick itself
+#      (``_memory_pressure_level``) — even a correctly-sized static cap can't
+#      see other tenants of the box, so under real observed pressure the
+#      dispatcher stops adding workers regardless of configured caps.
+#
+# Both fail open: on non-Linux hosts or any read error the sample is empty,
+# the derived default is None (no cap — unchanged behaviour), and the
+# pressure level is "unknown" (no spawn restriction).
+# ---------------------------------------------------------------------------
+
+# Assumed per-worker memory footprint for the derived default cap. Hermes
+# workers are full agent processes (Python + model client + tool subprocesses);
+# ~512 MiB is a deliberately conservative planning number so the derived cap
+# errs toward fewer workers on small VMs.
+MEMORY_GUARD_MB_PER_WORKER = 512
+# Bounds for the derived default: never below 2 (a board must still make
+# progress on the smallest hosted VM) and never above 8 (operators who want
+# more fan-out on big iron should say so explicitly in config).
+DERIVED_MAX_IN_PROGRESS_FLOOR = 2
+DERIVED_MAX_IN_PROGRESS_CEILING = 8
+
+
+def _system_memory_sample() -> dict:
+    """Best-effort system memory snapshot (KiB values), ``{}`` when unknown.
+
+    Delegates to :func:`gateway.lifecycle_ledger.sample_memory` (pure /proc
+    reads, Linux-only, never raises). Local import keeps ``kanban_db``
+    importable in stripped-down environments without the gateway package.
+    Module-level indirection is also the test seam — the shared conftest
+    patches this to ``{}`` so suite results don't depend on the CI runner's
+    live memory state.
+    """
+    try:
+        from gateway.lifecycle_ledger import sample_memory
+        return sample_memory() or {}
+    except Exception:
+        return {}
+
+
+def derive_default_max_in_progress(sample: Optional[Mapping[str, Any]] = None) -> Optional[int]:
+    """Memory-derived default for ``kanban.max_in_progress`` when unset.
+
+    ``clamp(MemTotal / MEMORY_GUARD_MB_PER_WORKER, FLOOR, CEILING)`` — e.g.
+    a 1 GiB VM derives 2, a 4 GiB VM derives 8. Returns ``None`` (no cap,
+    pre-fix behaviour) when total memory can't be determined, so dev
+    machines on macOS/Windows are unaffected.
+    """
+    if sample is None:
+        sample = _system_memory_sample()
+    total_kib = sample.get("mem_total_kib")
+    if isinstance(total_kib, bool) or not isinstance(total_kib, int) or total_kib <= 0:
+        return None
+    workers = (total_kib // 1024) // MEMORY_GUARD_MB_PER_WORKER
+    return max(
+        DERIVED_MAX_IN_PROGRESS_FLOOR,
+        min(workers, DERIVED_MAX_IN_PROGRESS_CEILING),
+    )
+
+
+def resolve_max_in_progress(configured: Optional[int]) -> Optional[int]:
+    """Return the effective global concurrency cap for a dispatch tick.
+
+    An explicit operator-configured value always wins. When unset, fall back
+    to the memory-derived default (see :func:`derive_default_max_in_progress`).
+    Callers that parse config (gateway dispatcher, ``hermes kanban dispatch``)
+    should route through this so both paths agree.
+    """
+    if configured is not None:
+        return configured
+    return derive_default_max_in_progress()
+
+
+def configured_max_in_progress() -> Optional[int]:
+    """Read ``kanban.max_in_progress`` from config, or None when unset/invalid.
+
+    Small shared parser so every dispatch entry point (gateway watcher, CLI
+    dispatch, standalone daemon) agrees on what "explicitly configured"
+    means: a positive integer wins, anything else falls through to the
+    memory-derived default via :func:`resolve_max_in_progress`.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get(
+            "max_in_progress"
+        )
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        ival = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return ival if ival >= 1 else None
+
+
+def count_running_tasks(conn: sqlite3.Connection) -> int:
+    """Return the number of tasks currently in ``status='running'``.
+
+    Used by the gateway's multi-board sweep to account for workers on
+    OTHER boards against the host-level concurrency budget (OOF-30): the
+    memory-derived cap bounds the machine, so each board's tick must see
+    the machine's total, not just its own. Fails open to 0 — a broken
+    board must not brick dispatch on healthy ones (corruption is handled
+    separately by the watcher's quarantine logic).
+    """
+    try:
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
+            ).fetchone()[0]
+        )
+    except Exception:
+        return 0
+
+
+def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
+    """Total ``running`` tasks across every board EXCEPT ``board``.
+
+    The concurrency caps bound the HOST (workers are OS processes sharing
+    one machine's memory), but each board's dispatch tick only sees its own
+    DB. Without this, a memory-derived cap of N gets multiplied by the
+    number of active boards — reproduced in review of OOF-30: two boards
+    each spawned N workers on a derived N-worker host budget.
+
+    Boards are matched by resolved DB path, so the ``HERMES_KANBAN_DB``
+    override (which pins every board to one file) naturally yields 0.
+    Fails open per board: one broken/corrupt board must not brick dispatch
+    on the healthy ones.
+    """
+    try:
+        current_path = str(kanban_db_path(board=board).expanduser().resolve())
+    except Exception:
+        current_path = None
+    try:
+        boards = list_boards(include_archived=False)
+    except Exception:
+        return 0
+    total = 0
+    for meta in boards:
+        slug = meta.get("slug") or DEFAULT_BOARD
+        try:
+            path = kanban_db_path(board=slug).expanduser()
+            resolved = str(path.resolve())
+            if current_path is not None and resolved == current_path:
+                continue
+            if not path.exists():
+                continue
+            other = connect(board=slug)
+            try:
+                total += count_running_tasks(other)
+            finally:
+                try:
+                    other.close()
+                except Exception:
+                    pass
+        except Exception:
+            continue
+    return total
+
+
+def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
+    """Classify current system memory pressure: ok/elevated/critical/unknown.
+
+    Reuses :func:`gateway.memory_status.classify_pressure` so the dispatcher's
+    idea of "critical" matches the memory banner users see on the dashboard
+    and the lifecycle ledger's OOM-suspicion heuristics (NS-608/NS-656).
+    ``unknown`` (non-Linux, read failure) imposes no restriction — the guard
+    must never brick dispatch on hosts where /proc isn't available.
+    """
+    if sample is None:
+        sample = _system_memory_sample()
+    if not sample:
+        return "unknown"
+    try:
+        from gateway.memory_status import classify_pressure
+        return classify_pressure(
+            sample.get("mem_available_kib"), sample.get("mem_total_kib")
+        )
+    except Exception:
+        return "unknown"
+
+
 def dispatch_once(
     conn: sqlite3.Connection,
     *,
@@ -9653,6 +10448,13 @@ def _dispatch_once_locked(
     a 60-second tick interval could grow concurrency by N every minute on a
     busy board and accumulate without bound.
 
+    ``max_in_progress`` is a **host-level** concurrency cap (OOF-30): it
+    counts running tasks on every active board — not just this one — plus
+    this tick's spawns. Workers are OS processes sharing one machine's
+    memory, so a per-board interpretation would multiply the cap by the
+    number of active boards. ``max_spawn`` retains its historical per-board
+    semantics.
+
     ``spawn_fn`` defaults to ``_default_spawn``. Tests pass a stub.
     ``board`` pins workspace/log/db resolution for this tick to a specific
     board. When omitted, the current-board resolution chain is used.
@@ -9691,14 +10493,6 @@ def _dispatch_once_locked(
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = recompute_ready(conn, failure_limit=failure_limit)
 
-    # Both knobs are total in-flight caps. Collapse them before either lane
-    # dispatches so ready and review workers consume the same budget without
-    # subtracting the already-running count twice.
-    if max_in_progress is not None and (
-        max_spawn is None or max_in_progress < max_spawn
-    ):
-        max_spawn = max_in_progress
-
     # Count tasks already running so max_spawn enforces concurrency rather
     # than a per-tick spawn budget. See the docstring above for the full
     # rationale; the short version is that a 60-second tick interval with a
@@ -9707,18 +10501,101 @@ def _dispatch_once_locked(
     # they sit in status='running' until the worker calls
     # kanban_complete/kanban_block (or the dispatcher TTL-reclaims them).
     running_count = 0
+    spawn_budget: Optional[int] = None
+    if max_spawn is not None or max_in_progress is not None:
+        running_count = count_running_tasks(conn)
+
+    # Convert any concurrency caps into a shared additional-spawns budget
+    # for this tick. Both ready and review loops consume from the same
+    # budget so the total number of new workers stays bounded.
     if max_spawn is not None:
-        running_count = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
-            ).fetchone()[0]
+        if running_count >= max_spawn:
+            return result
+        spawn_budget = max_spawn - running_count
+
+    # Honour kanban.max_in_progress across both ready and review queues: if
+    # the board already has enough running tasks, skip this tick entirely.
+    # When there is room left, intersect the remaining in-progress budget
+    # with any explicit max_spawn cap above.
+    #
+    # max_in_progress is a HOST-level cap, not a per-board one (OOF-30):
+    # workers are OS processes sharing one machine's memory, so running
+    # workers on every other board count against the same budget. Without
+    # this, N active boards multiply the cap by N — exactly the fan-out
+    # the memory-derived default exists to prevent.
+    if max_in_progress is not None:
+        total_running = running_count + count_running_tasks_other_boards(board)
+        if total_running >= max_in_progress:
+            return result
+        remaining = max_in_progress - total_running
+        if spawn_budget is None or spawn_budget > remaining:
+            spawn_budget = remaining
+
+    # Memory-pressure guard (OOF-30/OOF-77): even a well-chosen static cap
+    # can't see the host's actual memory state (other tenants, bloated
+    # long-lived workers, dashboard growth). Under observed pressure the
+    # dispatcher stops adding load: critical -> spawn nothing this tick;
+    # elevated -> at most one new worker. Reclaim/promotion above already
+    # ran, so board bookkeeping stays live either way, and deferred tasks
+    # simply wait for a later tick. "unknown" imposes no restriction.
+    pressure = _memory_pressure_level()
+    if pressure == "critical":
+        result.memory_pressure = pressure
+        _log.warning(
+            "kanban dispatch: system memory pressure is critical; "
+            "spawning no new workers this tick (deferred, not dropped)"
         )
+        return result
+    if pressure == "elevated":
+        result.memory_pressure = pressure
+        if spawn_budget is None or spawn_budget > 1:
+            _log.warning(
+                "kanban dispatch: system memory pressure is elevated; "
+                "limiting to at most 1 new worker this tick"
+            )
+            spawn_budget = 1
 
     ready_rows = conn.execute(
         "SELECT id, assignee FROM tasks "
         "WHERE status = 'ready' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
+    # Review rows are enumerated up front (not after the ready loop) so the
+    # budget split below can see whether review work exists at all.
+    review_rows = []
+    if review_dispatch_enabled():
+        review_rows = conn.execute(
+            "SELECT id, assignee FROM tasks "
+            "WHERE status = 'review' AND claim_lock IS NULL "
+            "ORDER BY priority DESC, created_at ASC"
+        ).fetchall()
+    # Review-lane reservation (OOF-30 review finding): the ready loop runs
+    # first and used to consume the ENTIRE shared budget, so a sustained
+    # ready backlog permanently starved autonomous reviews — completed work
+    # sat in 'review' forever while new work kept spawning. When spawnable
+    # review work exists and the tick has any budget, hold one slot back
+    # from the ready loop so the review lane always gets a spawn
+    # opportunity. The reservation is per-tick and self-releasing: with no
+    # spawnable review work (or no cap at all) the ready loop keeps the
+    # full budget. "Spawnable" mirrors the review loop's own gate
+    # (assigned + real profile) so a review column full of human-pulled
+    # control-plane lanes doesn't permanently tax ready throughput.
+    def _any_spawnable_review() -> bool:
+        if not review_rows:
+            return False
+        try:
+            from hermes_cli.profiles import profile_exists as _rpe
+        except Exception:
+            # Profiles module unavailable (test stubs, exotic envs) —
+            # assume spawnable, matching the review loop's own fallback.
+            return any(row["assignee"] for row in review_rows)
+        return any(
+            row["assignee"] and _rpe(row["assignee"]) for row in review_rows
+        )
+
+    ready_budget = spawn_budget
+    if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review():
+        ready_budget = max(spawn_budget - 1, 0)
     spawned = 0
     # Per-profile concurrency cap (#21582): when set, track how many
     # workers each assignee already has in flight, and refuse to spawn
@@ -9757,7 +10634,7 @@ def _dispatch_once_locked(
             # there, with the existing diagnostic.
             _default_assignee_resolved = True
     for row in ready_rows:
-        if max_spawn is not None and running_count + spawned >= max_spawn:
+        if ready_budget is not None and spawned >= ready_budget:
             break
         row_assignee = row["assignee"]
         if not row_assignee:
@@ -9954,15 +10831,15 @@ def _dispatch_once_locked(
     # ``sdlc-review`` skill and reviewer workers can now approve, request
     # changes without block-loop accounting, or escalate a genuine blocker.
     # Human-only boards can disable it with ``kanban.review_dispatch``.
-    review_rows = []
-    if review_dispatch_enabled():
-        review_rows = conn.execute(
-            "SELECT id, assignee FROM tasks "
-            "WHERE status = 'review' AND claim_lock IS NULL "
-            "ORDER BY priority DESC, created_at ASC"
-        ).fetchall()
+    #
+    # ``review_rows`` was enumerated before the ready loop; when it is
+    # non-empty the ready loop ran against ``ready_budget`` (one slot held
+    # back) so this lane cannot be permanently starved by a sustained
+    # ready backlog. The review loop itself still checks the FULL shared
+    # ``spawn_budget`` — the reservation caps the ready lane, it does not
+    # grant the review lane extra capacity.
     for row in review_rows:
-        if max_spawn is not None and running_count + spawned >= max_spawn:
+        if spawn_budget is not None and spawned >= spawn_budget:
             break
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
@@ -10584,6 +11461,11 @@ def run_daemon(
     on SIGINT / SIGTERM so ``hermes kanban daemon`` is systemd-friendly.
     ``stop_event`` (a :class:`threading.Event`) and ``on_tick`` (a
     callable receiving the :class:`DispatchResult`) are test hooks.
+
+    Each tick resolves ``kanban.max_in_progress`` (explicit config, else
+    the memory-derived default) exactly like the gateway-embedded
+    dispatcher and ``hermes kanban dispatch`` — the standalone daemon must
+    not be the one uncapped entry point (OOF-30).
     """
     import signal
     import threading
@@ -10607,10 +11489,22 @@ def run_daemon(
 
     while not stop_event.is_set():
         try:
+            # Resolve the global concurrency cap the same way the gateway
+            # dispatcher and `hermes kanban dispatch` do (OOF-30): explicit
+            # kanban.max_in_progress wins, otherwise the memory-derived
+            # default applies. The standalone daemon previously passed no
+            # cap at all — the shipped systemd path could still fan out an
+            # entire backlog in one tick even with the derived default in
+            # place everywhere else. Re-resolved every tick (config load is
+            # mtime-cached) so operator edits apply without a restart.
+            max_in_progress = resolve_max_in_progress(
+                configured_max_in_progress()
+            )
             with contextlib.closing(connect()) as conn:
                 res = dispatch_once(
                     conn,
                     max_spawn=max_spawn,
+                    max_in_progress=max_in_progress,
                     failure_limit=failure_limit,
                 )
             if on_tick is not None:

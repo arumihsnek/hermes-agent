@@ -546,13 +546,34 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         help="Emit JSON (structured) instead of the default human table",
     )
 
-    # --- link / unlink ---
+    # --- link / unlink / gates ---
     p_link = sub.add_parser("link", help="Add a parent->child dependency")
     p_link.add_argument("parent_id")
     p_link.add_argument("child_id")
+    p_link.add_argument(
+        "--dependency-gate", default=None, metavar="JSON",
+        help=(
+            "Attach a dependency gate to this edge as a JSON object string, "
+            "e.g. '{\"gate_type\": \"outcome\", \"accepted_values\": [\"GO\"]}'. "
+            "Keys: gate_type (outcome|authorization), accepted_values, "
+            "authorization_scope. A gated edge blocks the child until the "
+            "parent's terminal run outcome is in accepted_values."
+        ),
+    )
     p_unlink = sub.add_parser("unlink", help="Remove a parent->child dependency")
     p_unlink.add_argument("parent_id")
     p_unlink.add_argument("child_id")
+
+    p_gates = sub.add_parser(
+        "gates",
+        help="List dependency gates on linked edges (read-only)",
+    )
+    p_gates.add_argument("--child", default=None,
+                         help="Only gates whose child task id matches")
+    p_gates.add_argument("--parent", default=None,
+                         help="Only gates whose parent task id matches")
+    p_gates.add_argument("--json", action="store_true",
+                         help="Emit JSON (structured) instead of human text")
 
     # --- claim ---
     p_claim = sub.add_parser(
@@ -994,6 +1015,10 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
                       help="Delete task_events older than N days for terminal tasks (default: 30)")
     p_gc.add_argument("--log-retention-days", type=int, default=30,
                       help="Delete worker log files older than N days (default: 30)")
+    p_gc.add_argument(
+        "--fixture-context", action="store_true",
+        help="Do not archive ownerless graph-isolated fixture cards (disposable board)",
+    )
 
     # --- repair ---
     p_repair = sub.add_parser(
@@ -1120,6 +1145,7 @@ def kanban_command(args: argparse.Namespace) -> int:
             "diag":     _cmd_diagnostics,
             "link":     _cmd_link,
             "unlink":   _cmd_unlink,
+            "gates":    _cmd_gates,
             "claim":    _cmd_claim,
             "comment":  _cmd_comment,
             "attach":   _cmd_attach,
@@ -2066,10 +2092,130 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_dependency_gate(raw: str) -> dict:
+    """Parse a ``--dependency-gate`` JSON object string.
+
+    Returns the parsed dict for ``kb.link_tasks(dependency_gate=...)``.
+    Raises ``ValueError`` with an operator-readable message when the input
+    is not a JSON object or contains keys the store does not model — a
+    typoed key (e.g. ``accepted_value``) must fail loudly rather than
+    silently attach a gate that can never pass.
+    """
+    import json as _json
+
+    try:
+        parsed = _json.loads(raw)
+    except _json.JSONDecodeError as exc:
+        raise ValueError(f"invalid --dependency-gate JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("--dependency-gate must be a JSON object")
+    unknown = set(parsed) - {"gate_type", "accepted_values", "authorization_scope"}
+    if unknown:
+        raise ValueError(
+            "unknown --dependency-gate key(s): " + ", ".join(sorted(unknown))
+            + " (supported: gate_type, accepted_values, authorization_scope)"
+        )
+    return parsed
+
+
 def _cmd_link(args: argparse.Namespace) -> int:
+    gate = None
+    gate_raw = getattr(args, "dependency_gate", None)
+    if gate_raw is not None:
+        try:
+            gate = _parse_dependency_gate(gate_raw)
+        except ValueError as exc:
+            print(f"kanban: {exc}", file=sys.stderr)
+            return 2
     with kb.connect_closing() as conn:
-        kb.link_tasks(conn, args.parent_id, args.child_id)
+        kb.link_tasks(conn, args.parent_id, args.child_id,
+                      dependency_gate=gate)
     print(f"Linked {args.parent_id} -> {args.child_id}")
+    if gate is not None:
+        bits = [f"gate_type={gate.get('gate_type') or '-'}"]
+        values = gate.get("accepted_values") or []
+        if values:
+            bits.append("accepted_values=" + ",".join(str(v) for v in values))
+        if gate.get("authorization_scope"):
+            bits.append(f"authorization_scope={gate['authorization_scope']}")
+        print("  dependency_gate: " + " ".join(bits))
+    return 0
+
+
+_GATES_JSON_FIELDS = (
+    "parent_id", "child_id", "gate_type", "accepted_values",
+    "authorization_scope", "created_at", "created_by",
+    "updated_at", "updated_by",
+)
+
+
+def _fetch_dependency_gates(conn, parent_id=None, child_id=None):
+    """Read task_dependency_gates rows (read-only) with parsed accepted_values."""
+    where, params = [], []
+    if parent_id is not None:
+        where.append("parent_id = ?")
+        params.append(parent_id)
+    if child_id is not None:
+        where.append("child_id = ?")
+        params.append(child_id)
+    sql = ("SELECT " + ", ".join(_GATES_JSON_FIELDS) +
+           " FROM task_dependency_gates")
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY child_id, parent_id"
+    rows = []
+    for row in conn.execute(sql, params).fetchall():
+        record = {field: row[field] for field in _GATES_JSON_FIELDS}
+        try:
+            record["accepted_values"] = json.loads(record["accepted_values"])
+        except (TypeError, ValueError):
+            # Keep the raw stored form; malformed JSON is surfaced verbatim
+            # so proofs cite what the store actually holds.
+            pass
+        rows.append(record)
+    return rows
+
+
+def _cmd_gates(args: argparse.Namespace) -> int:
+    """List dependency-gate rows on the board (read-only).
+
+    Gives enforcement proofs and operators a supported read surface for
+    task_dependency_gates without raw DB access.
+    """
+    with kb.connect_closing() as conn:
+        rows = _fetch_dependency_gates(
+            conn,
+            parent_id=getattr(args, "parent", None),
+            child_id=getattr(args, "child", None),
+        )
+    if getattr(args, "json", False):
+        print(json.dumps(
+            {"dependency_gates": rows}, indent=2, ensure_ascii=False))
+        return 0
+    if not rows:
+        print("No dependency gates found"
+              + (" matching the given filters." if
+                 (getattr(args, "parent", None) or getattr(args, "child", None))
+                 else "."))
+        return 0
+    print(f"Dependency gates ({len(rows)}):")
+    for g in rows:
+        values = g["accepted_values"]
+        if isinstance(values, str):
+            shown = values
+        else:
+            shown = ",".join(str(v) for v in values or [])
+        line = f"  {g['parent_id']} -> {g['child_id']}  type={g['gate_type']}  accepted=[{shown}]"
+        scope = g.get("authorization_scope")
+        if scope:
+            line += f"  scope={scope}"
+        updated = g.get("updated_at")
+        if updated:
+            line += f"  updated={_fmt_ts(updated)}"
+            by = g.get("updated_by")
+            if by:
+                line += f" by {by}"
+        print(line)
     return 0
 
 
@@ -3239,6 +3385,9 @@ def _cmd_gc(args: argparse.Namespace) -> int:
     event_days = getattr(args, "event_retention_days", 30)
     log_days = getattr(args, "log_retention_days", 30)
     with kb.connect_closing() as conn:
+        fixture_ids = kb.cleanup_synthetic_fixtures(
+            conn, fixture_context=bool(getattr(args, "fixture_context", False)),
+        )
         removed_events = kb.gc_events(
             conn, older_than_seconds=event_days * 24 * 3600,
         )
@@ -3246,7 +3395,8 @@ def _cmd_gc(args: argparse.Namespace) -> int:
         older_than_seconds=log_days * 24 * 3600,
     )
     print(f"GC complete: {removed_ws} workspace(s), "
-          f"{removed_events} event row(s), {removed_logs} log file(s) removed")
+          f"{removed_events} event row(s), {removed_logs} log file(s) removed; "
+          f"{len(fixture_ids)} synthetic fixture(s) archived")
     return 0
 
 

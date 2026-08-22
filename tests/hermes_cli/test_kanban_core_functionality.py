@@ -1408,3 +1408,139 @@ def test_notify_sub_starts_caught_up_on_active_task(kanban_home):
         conn.close()
 
 
+# ---------------------------------------------------------------------------
+# Protocol-violation completion fix regression tests (t_8ac80314)
+# ---------------------------------------------------------------------------
+
+
+def test_normal_completion_succeeds(kanban_home):
+    """Normal completion of a claimed task succeeds."""
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="normal complete", assignee="worker")
+        kb.claim_task(conn, tid)
+        run = kb.latest_run(conn, tid)
+
+        ok = kb.complete_task(conn, tid, result="done", summary="ok")
+        assert ok is True
+        assert kb.get_task(conn, tid).status == "done"
+        # The run should be marked completed
+        r = kb.latest_run(conn, tid)
+        assert r.outcome == "completed"
+    finally:
+        conn.close()
+
+
+def test_completion_after_protocol_violation_retry(kanban_home):
+    """A task that suffered a protocol violation can be completed on retry
+    even when the worker's env carries the OLD run_id."""
+    import time
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="protocol violation retry", assignee="worker")
+
+        # First run: simulate protocol violation
+        kb.claim_task(conn, tid)
+        run1 = kb.latest_run(conn, tid)
+        fake_pid = 999999
+        kb._set_worker_pid(conn, tid, fake_pid)
+        old_started = int(time.time()) - 100
+        conn.execute("UPDATE tasks SET started_at = ? WHERE id = ?", (old_started, tid))
+        conn.execute("UPDATE task_runs SET started_at = ? WHERE id = ?", (old_started, run1.id))
+        conn.commit()
+        kb._record_worker_exit(fake_pid, 0)  # clean exit
+
+        original_pid_alive = kb._pid_alive
+        kb._pid_alive = lambda pid: False if pid == fake_pid else original_pid_alive(pid)
+        try:
+            kb.detect_crashed_workers(conn)
+        finally:
+            kb._pid_alive = original_pid_alive
+
+        # Task should be back at ready with current_run_id cleared
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+        assert task.current_run_id is None
+
+        # Retry: new worker claims the task
+        kb.claim_task(conn, tid)
+        run2 = kb.latest_run(conn, tid)
+        assert run2.id != run1.id
+
+        # Retry worker tries to complete with the OLD run_id (simulating
+        # HERMES_KANBAN_RUN_ID still set to run1.id in the worker env)
+        ok = kb.complete_task(conn, tid, result="retry complete", summary="retry", expected_run_id=run1.id)
+        assert ok is True, "completion should succeed against the new run"
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "done"
+
+        # The NEW run should be marked completed, not the old one
+        runs = kb.list_runs(conn, tid)
+        run1_after = kb.get_run(conn, run1.id)
+        run2_after = kb.get_run(conn, run2.id)
+        assert run1_after.outcome == "crashed"  # old run ended by detect_crashed_workers
+        assert run2_after.outcome == "completed"  # new run ended by completion
+    finally:
+        conn.close()
+
+
+def test_stale_run_rejected_when_not_protocol_violation(kanban_home):
+    """A stale run (reclaimed/invalidated but still open) cannot be used to complete.
+
+    This tests the case where a run was reclaimed but the task was NOT
+    re-claimed yet - a worker holding an old run_id tries to complete
+    against a run that's been reclaimed but the task is still in a state
+    where the run is not yet replaced. In practice, claim_task always
+    closes leaked runs, so this is a defense-in-depth test.
+    """
+    import time
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="stale run rejection", assignee="worker")
+        kb.claim_task(conn, tid)
+        run_a = kb.latest_run(conn, tid)
+
+        # Manually reclaim the run (simulate a reclaim without re-claim)
+        conn.execute("UPDATE task_runs SET status='reclaimed', outcome='reclaimed', ended_at=?, claim_lock=NULL WHERE id=?", (int(time.time()), run_a.id))
+        conn.execute("UPDATE tasks SET status='ready', claim_lock=NULL, worker_pid=NULL, current_run_id=NULL WHERE id=?", (tid,))
+        conn.commit()
+
+        # Run A is now reclaimed (ended). A stale worker tries to complete with run_a.id.
+        # Since the run is ended, our fix will look for a current_run_id, but there isn't one
+        # (task is ready). The completion should fail because there's no active run.
+        ok = kb.complete_task(conn, tid, result="stale complete", summary="stale", expected_run_id=run_a.id)
+        # The completion against an ended run with no current run should fail
+        assert ok is False, "completion against ended run with no active run should fail"
+
+        # Now claim and complete normally
+        kb.claim_task(conn, tid)
+        run_b = kb.latest_run(conn, tid)
+        ok = kb.complete_task(conn, tid, result="normal complete", summary="ok", expected_run_id=run_b.id)
+        assert ok is True
+    finally:
+        conn.close()
+
+
+def test_terminal_double_completion_rejected(kanban_home):
+    """A task that is already done cannot be completed again."""
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="double complete", assignee="worker")
+        kb.claim_task(conn, tid)
+        run = kb.latest_run(conn, tid)
+
+        # First completion
+        ok1 = kb.complete_task(conn, tid, result="first", summary="first")
+        assert ok1 is True
+        assert kb.get_task(conn, tid).status == "done"
+
+        # Second completion attempt (should fail)
+        ok2 = kb.complete_task(conn, tid, result="second", summary="second", expected_run_id=run.id)
+        assert ok2 is False, "double completion should be rejected"
+
+        # Task should remain done
+        assert kb.get_task(conn, tid).status == "done"
+    finally:
+        conn.close()
+
