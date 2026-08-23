@@ -764,6 +764,49 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         help="Permanently delete already-archived task ids from the board",
     )
 
+    # --- supersede / reparent (canonical generation & dependency mutations) ---
+    p_supersede = sub.add_parser(
+        "supersede",
+        help="Record an explicit successor task (fail-closed vs the dispatcher ticker)",
+    )
+    p_supersede.add_argument("task_id")
+    p_supersede.add_argument("--replacement", required=True,
+                             help="Successor task id (must already exist)")
+    p_supersede.add_argument("--reason", default=None,
+                             help="Why this card is being superseded (recorded in provenance)")
+    p_supersede.add_argument(
+        "--expected-run-id", type=int, default=None,
+        help=("REQUIRED when the task is running: pin the current run id so a live "
+              "worker is never stranded mid-flight"),
+    )
+
+    p_reparent = sub.add_parser(
+        "reparent",
+        help="Atomically move a task under a new parent (retires old edges + gates)",
+    )
+    p_reparent.add_argument("child_id")
+    p_reparent.add_argument("--new-parent", required=True)
+    p_reparent.add_argument(
+        "--replace-parent", default=None,
+        help="Retire only this parent edge (default: retire ALL active edges)",
+    )
+    p_reparent.add_argument(
+        "--dependency-gate", default=None, metavar="JSON",
+        help=(
+            "Attach/replace a dependency gate on the new edge as JSON, e.g. "
+            "'{\"gate_type\": \"authorization\", \"accepted_values\": [\"YES\"], "
+            "\"authorization_scope\": \"traffic_switch_once\"}'"
+        ),
+    )
+
+    p_resolve = sub.add_parser(
+        "resolve-archived-parent",
+        help="Attach an explicit successor mapping to an ALREADY-ARCHIVED card",
+    )
+    p_resolve.add_argument("task_id", help="Archived task id")
+    p_resolve.add_argument("--replacement", required=True,
+                           help="Successor task id")
+
     # --- tail ---
     p_tail = sub.add_parser("tail", help="Follow a task's event stream")
     p_tail.add_argument("task_id")
@@ -1161,6 +1204,9 @@ def kanban_command(args: argparse.Namespace) -> int:
             "reopen-review":  _cmd_reopen_review,
             "promote":  _cmd_promote,
             "archive":  _cmd_archive,
+            "supersede": _cmd_supersede,
+            "reparent": _cmd_reparent,
+            "resolve-archived-parent": _cmd_resolve_archived_parent,
             "tail":     _cmd_tail,
             "dispatch": _cmd_dispatch,
             "daemon":   _cmd_daemon,
@@ -2742,6 +2788,79 @@ def _cmd_archive(args: argparse.Namespace) -> int:
             else:
                 print(f"Archived {tid}")
     return 0 if not failed else 1
+
+
+def _cmd_supersede(args: argparse.Namespace) -> int:
+    replacement = args.replacement
+    gate_json = getattr(args, "dependency_gate", None)
+    with kb.connect_closing() as conn:
+        ok = kb.supersede_task(
+            conn, args.task_id, replacement,
+            actor=os.getenv("HERMES_PROFILE") or "cli",
+            reason=args.reason,
+            expected_run_id=args.expected_run_id,
+        )
+    if not ok:
+        print(
+            f"cannot supersede {args.task_id}: unknown ids, already superseded to a "
+            "different successor, or running without --expected-run-id matching the "
+            "live run",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"Superseded {args.task_id} -> {replacement}")
+    return 0
+
+
+def _cmd_reparent(args: argparse.Namespace) -> int:
+    gate = None
+    if args.dependency_gate:
+        try:
+            gate = json.loads(args.dependency_gate)
+        except json.JSONDecodeError as exc:
+            print(f"invalid --dependency-gate JSON: {exc}", file=sys.stderr)
+            return 1
+        if not isinstance(gate, dict):
+            print("--dependency-gate must be a JSON object", file=sys.stderr)
+            return 1
+    with kb.connect_closing() as conn:
+        try:
+            ok = kb.reparent_task(
+                conn, args.child_id, args.new_parent,
+                replace_parent_id=args.replace_parent,
+                dependency_gate=gate,
+                actor=os.getenv("HERMES_PROFILE") or "cli",
+            )
+        except ValueError as exc:
+            print(f"cannot reparent: {exc}", file=sys.stderr)
+            return 1
+    if not ok:
+        print(
+            f"cannot reparent {args.child_id}: unknown task(s), terminal child state, "
+            "cycle, or --replace-parent edge not active",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"Reparented {args.child_id} -> {args.new_parent}")
+    return 0
+
+
+def _cmd_resolve_archived_parent(args: argparse.Namespace) -> int:
+    with kb.connect_closing() as conn:
+        try:
+            ok = kb.resolve_archived_parent(
+                conn, args.task_id, args.replacement,
+                actor=os.getenv("HERMES_PROFILE") or "cli",
+            )
+        except ValueError as exc:
+            print(f"cannot resolve: {exc}", file=sys.stderr)
+            return 1
+    if not ok:
+        print(f"cannot resolve {args.task_id}: not archived or unknown successor",
+              file=sys.stderr)
+        return 1
+    print(f"Resolved archived {args.task_id} -> {args.replacement}")
+    return 0
 
 
 def _cmd_tail(args: argparse.Namespace) -> int:

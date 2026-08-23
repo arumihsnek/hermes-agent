@@ -2773,6 +2773,35 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         "ON task_dependency_gates(child_id)"
     )
 
+    # Edge lifecycle columns (edge_state / retired_at / retired_by) back the
+    # canonical reparent/supersede primitives: old edges are RETIRED, never
+    # deleted, so reconciliation history stays auditable. Older DBs predate
+    # these columns (some boards got them via ad-hoc migration only); add
+    # them everywhere via init_db so every board has the full schema.
+    links_table_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_links'"
+    ).fetchone() is not None
+    if links_table_exists:
+        link_cols = {row["name"] for row in conn.execute("PRAGMA table_info(task_links)")}
+        # NOTE: add_column_if_missing takes the FULL column DDL (name included),
+        # e.g. ("tenant", "tenant TEXT") — matching the existing call sites.
+        for name, definition in (
+            ("edge_state", "edge_state TEXT NOT NULL DEFAULT 'active'"),
+            ("retired_at", "retired_at INTEGER"),
+            ("retired_by", "retired_by TEXT"),
+        ):
+            if name not in link_cols:
+                _add_column_if_missing(conn, "task_links", name, definition)
+        link_cols = {row["name"] for row in conn.execute("PRAGMA table_info(task_links)")}
+        if "edge_state" in link_cols:
+            conn.execute(
+                "UPDATE task_links SET edge_state = 'active' WHERE edge_state IS NULL"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_task_links_child_active "
+                "ON task_links(child_id, edge_state)"
+            )
+
     notify_table_exists = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='kanban_notify_subs'"
     ).fetchone() is not None
@@ -7947,35 +7976,190 @@ def supersede_task(
     replacement_task_id: str,
     *,
     actor: str = "system",
+    reason: Optional[str] = None,
+    expected_run_id: Optional[int] = None,
 ) -> bool:
     """Record an explicit successor without rewriting historical edges.
 
-    The old task remains visible as ``superseded`` and its dependency links are
-    retained.  Dispatch follows ``superseded_by`` only after the successor
-    produces a typed terminal ``ACCEPT`` for legacy edges (or satisfies the
-    existing typed gate).
+    Fail-closed against the dispatcher ticker: a ``running`` task carries a
+    live claim/run, so it can only be superseded when the caller pins
+    ``expected_run_id`` to the task's CURRENT ``current_run_id`` (the same
+    optimistic-concurrency contract workers use to complete). Without that
+    pin the call refuses instead of yanking a live worker. Any other state
+    supersedes directly. Idempotent: re-superseding to the SAME replacement
+    is a no-op success (no duplicate events).
+
+    The old task ends as ``superseded`` with ``superseded_by`` set; its
+    dependency links are retained. Dispatch follows ``superseded_by`` only
+    after the successor produces a typed terminal ``ACCEPT`` for legacy
+    edges (or satisfies the existing typed gate).
     """
     if task_id == replacement_task_id:
         raise ValueError("a task cannot supersede itself")
     with write_txn(conn):
         old = conn.execute(
-            "SELECT id, status FROM tasks WHERE id = ?", (task_id,)
+            "SELECT id, status, current_run_id, superseded_by FROM tasks WHERE id = ?",
+            (task_id,),
         ).fetchone()
         replacement = conn.execute(
             "SELECT id FROM tasks WHERE id = ?", (replacement_task_id,)
         ).fetchone()
         if old is None or replacement is None:
             return False
-        conn.execute(
+        if old["status"] == "superseded":
+            # Idempotent only toward the same successor.
+            return old["superseded_by"] == replacement_task_id
+        if old["status"] == "archived":
+            # Archived history is reconciled via resolve_archived_parent()
+            # (keeps the archived record; attaches the successor mapping).
+            raise ValueError(
+                f"{task_id} is archived: use resolve_archived_parent() to map "
+                "its successor instead of flipping the historical record"
+            )
+        if old["status"] == "done":
+            # A completed card's outcome is evidence; generations reconcile
+            # FORWARD via the successor, never by rewriting the finished card.
+            raise ValueError(
+                f"{task_id} is done: its outcome is historical evidence; "
+                "supersede only open (todo/ready/blocked/review/triage) cards"
+            )
+        if old["status"] == "running":
+            if expected_run_id is None or int(old["current_run_id"] or -1) != int(expected_run_id):
+                # Refuse to strand a live worker: caller must acknowledge
+                # the exact run generation being superseded.
+                return False
+        cur = conn.execute(
             "UPDATE tasks SET status = 'superseded', superseded_by = ?, "
             "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL "
-            "WHERE id = ?",
-            (replacement_task_id, task_id),
+            "WHERE id = ? AND status = ?",
+            (replacement_task_id, task_id, old["status"]),
+        )
+        if cur.rowcount != 1:
+            return False
+        closed_run = _end_run(
+            conn, task_id, outcome="superseded", status="superseded",
+            summary=f"superseded by {replacement_task_id}"
+                    + (f": {reason}" if reason else ""),
         )
         _append_event(
             conn, task_id, "superseded",
-            {"replacement_task_id": replacement_task_id, "actor": actor},
+            {
+                "replacement_task_id": replacement_task_id,
+                "actor": actor,
+                "reason": reason,
+                "closed_run_id": closed_run,
+                "pinned_run_id": expected_run_id,
+            },
+            run_id=closed_run,
         )
+    recompute_ready(conn)
+    return True
+
+
+def reparent_task(
+    conn: sqlite3.Connection,
+    child_id: str,
+    new_parent_id: str,
+    *,
+    replace_parent_id: Optional[str] = None,
+    dependency_gate: Optional[Mapping[str, Any]] = None,
+    actor: str = "system",
+) -> bool:
+    """Atomically move ``child_id`` under ``new_parent_id``.
+
+    Canonical dependency mutation (replaces raw edge surgery): retires the
+    replaced parent edge (or ALL active edges when ``replace_parent_id`` is
+    omitted — no hidden parents survive), attaches the new edge with an
+    optional typed dependency gate, demotes a wrongly-ready child back to
+    ``todo`` under the shared evaluator, and writes one auditable
+    ``reparented`` event. Cycle-safe and idempotent toward the same target.
+    """
+    if child_id == new_parent_id:
+        raise ValueError("a task cannot depend on itself")
+    with write_txn(conn):
+        rows = conn.execute(
+            "SELECT id, status FROM tasks WHERE id IN (?, ?)",
+            (child_id, new_parent_id),
+        ).fetchall()
+        by_id = {r["id"]: r["status"] for r in rows}
+        if child_id not in by_id or new_parent_id not in by_id:
+            return False
+        if by_id[child_id] in ("archived", "superseded", "done"):
+            raise ValueError(
+                f"cannot reparent {child_id}: terminal state {by_id[child_id]!r} "
+                "(dependency edges of finished cards are historical evidence; "
+                "use supersede/resolve for generation reconciliation)"
+            )
+        if _would_cycle(conn, new_parent_id, child_id):
+            raise ValueError(
+                f"reparenting {child_id} under {new_parent_id} would create a cycle"
+            )
+        active = conn.execute(
+            "SELECT parent_id FROM task_links WHERE child_id = ? AND edge_state = 'active'",
+            (child_id,),
+        ).fetchall()
+        old_edges = [r["parent_id"] for r in active]
+        if replace_parent_id is not None:
+            if replace_parent_id not in old_edges:
+                return False
+            to_retire = [replace_parent_id]
+        else:
+            to_retire = old_edges
+        now = int(time.time())
+        for pid in to_retire:
+            conn.execute(
+                "UPDATE task_links SET edge_state = 'retired', retired_at = ?, "
+                "retired_by = ? WHERE child_id = ? AND parent_id = ? AND edge_state = 'active'",
+                (now, actor, child_id, pid),
+            )
+            conn.execute(
+                "DELETE FROM task_dependency_gates WHERE parent_id = ? AND child_id = ?",
+                (pid, child_id),
+            )
+            _append_event(
+                conn, child_id, "unlinked",
+                {"parent": pid, "child": child_id, "actor": actor,
+                 "why": "reparent"},
+            )
+        already = conn.execute(
+            "SELECT 1 FROM task_links WHERE parent_id = ? AND child_id = ?",
+            (new_parent_id, child_id),
+        ).fetchone()
+        if already:
+            conn.execute(
+                "UPDATE task_links SET edge_state = 'active', retired_at = NULL, "
+                "retired_by = NULL WHERE parent_id = ? AND child_id = ?",
+                (new_parent_id, child_id),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)",
+                (new_parent_id, child_id),
+            )
+        if dependency_gate is not None:
+            gate_type = str(dependency_gate.get("gate_type") or "").strip().lower()
+            if gate_type not in {"outcome", "authorization"}:
+                raise ValueError(f"invalid dependency gate type: {gate_type!r}")
+            accepted = normalize_gate_values(dependency_gate.get("accepted_values") or ())
+            scope = dependency_gate.get("authorization_scope")
+            conn.execute(
+                "INSERT OR REPLACE INTO task_dependency_gates "
+                "(parent_id, child_id, gate_type, accepted_values, authorization_scope, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (new_parent_id, child_id, gate_type, json.dumps(list(accepted)),
+                 scope, now, now),
+            )
+        _inherit_notify_subs(conn, child_id, (new_parent_id,))
+        _append_event(
+            conn, child_id, "reparented",
+            {"new_parent": new_parent_id, "retired_parents": to_retire,
+             "actor": actor, "gate": bool(dependency_gate)},
+        )
+        if not get_dispatch(conn, child_id).eligible:
+            conn.execute(
+                "UPDATE tasks SET status = 'todo' WHERE id = ? AND status IN ('ready', 'review')",
+                (child_id,),
+            )
     recompute_ready(conn)
     return True
 
