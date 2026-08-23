@@ -4033,7 +4033,8 @@ def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
             continue
         seen.add(node)
         rows = conn.execute(
-            "SELECT child_id FROM task_links WHERE parent_id = ?", (node,)
+            "SELECT child_id FROM task_links WHERE parent_id = ? "
+            "AND (edge_state IS NULL OR edge_state = 'active')", (node,)
         ).fetchall()
         stack.extend(r["child_id"] for r in rows)
     return False
@@ -6003,7 +6004,8 @@ def get_dispatch(conn: sqlite3.Connection, task_id: str, *, now: Optional[int] =
         "SELECT l.parent_id, g.gate_type, g.accepted_values, g.authorization_scope "
         "FROM task_links l LEFT JOIN task_dependency_gates g "
         "ON g.parent_id = l.parent_id AND g.child_id = l.child_id "
-        "WHERE l.child_id = ? ORDER BY l.parent_id",
+        "WHERE l.child_id = ? AND (l.edge_state IS NULL OR l.edge_state = 'active') "
+        "ORDER BY l.parent_id",
         (task_id,),
     ).fetchall()
     for row in rows:
@@ -7546,10 +7548,12 @@ def invalidate_descendants_for_parent_reopen(
             """
             WITH RECURSIVE descendants(id) AS (
                 SELECT child_id FROM task_links WHERE parent_id = ?
+                AND (edge_state IS NULL OR edge_state = 'active')
                 UNION
                 SELECT l.child_id
                 FROM task_links l
                 JOIN descendants d ON d.id = l.parent_id
+                WHERE (l.edge_state IS NULL OR l.edge_state = 'active')
             )
             SELECT t.id, t.status, t.current_run_id, t.worker_pid, t.claim_lock
             FROM descendants d

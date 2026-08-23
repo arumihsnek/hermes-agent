@@ -173,6 +173,23 @@ def test_reparent_carries_typed_authorization_gate_and_demotes_ready(board):
         assert not el.eligible
 
 
+def test_get_dispatch_ignores_retired_edges(board):
+    with kb.connect() as conn:
+        p = _task(conn, "p")
+        child = _task(conn, "c")
+        s = _task(conn, "succ")
+        kb.link_tasks(conn, p, child,
+                      dependency_gate={"gate_type": "outcome",
+                                       "accepted_values": ["PASS"]})
+        # reparent to a successor retires the p->child edge
+        kb.reparent_task(conn, child, s, replace_parent_id=p,
+                         dependency_gate={"gate_type": "outcome",
+                                          "accepted_values": ["PASS"]})
+        d = kb.get_dispatch(conn, child)
+        assert not d.eligible
+        assert all(f.parent_id != p for f in d.failures), d.failures
+
+
 def test_reparent_refuses_cycle_and_terminal_child(board):
     with kb.connect() as conn:
         p = _task(conn, "p")
