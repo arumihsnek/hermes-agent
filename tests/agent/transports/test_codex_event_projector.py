@@ -203,7 +203,12 @@ class TestMcpToolCallProjection:
 
 
 class TestUserAndOpaqueProjection:
-    def test_user_message_text_fragments_only(self) -> None:
+    def test_user_message_is_not_projected_into_hermes_transcript(self) -> None:
+        """The gateway already appended the inbound user turn.
+
+        Codex echoes it as a ``userMessage`` item; projecting that echo would
+        persist the same inbound message a second time.
+        """
         item = {
             "type": "userMessage", "id": "u1",
             "content": [
@@ -215,9 +220,7 @@ class TestUserAndOpaqueProjection:
         msgs = CodexEventProjector().project(
             {"method": "item/completed", "params": {"item": item}}
         ).messages
-        assert msgs[0]["role"] == "user"
-        assert "hello" in msgs[0]["content"]
-        assert "world" in msgs[0]["content"]
+        assert msgs == []
 
     def test_opaque_item_recorded_without_fabricated_tool_calls(self) -> None:
         item = {"type": "plan", "id": "p1", "text": "do the thing"}

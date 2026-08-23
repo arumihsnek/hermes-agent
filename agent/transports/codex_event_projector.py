@@ -107,7 +107,11 @@ class CodexEventProjector:
         if item_type == "dynamicToolCall":
             return self._project_dynamic_tool_call(item, item_id)
         if item_type == "userMessage":
-            return self._project_user_message(item)
+            # The standard Hermes turn flow appends and persists the inbound
+            # user message before codex_app_server starts. Codex echoes that
+            # input as a completed userMessage item; projecting the echo would
+            # create a second durable user row (#42039).
+            return ProjectionResult()
 
         # Unknown / rare items (plan, hookPrompt, collabAgentToolCall, etc.)
         # — record as opaque assistant note so memory review can still see
