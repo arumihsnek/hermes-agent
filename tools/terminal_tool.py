@@ -3120,43 +3120,48 @@ def terminal_tool(
 
         # Governed worker Git mutations cross a second, structured boundary.
         # Prompt approval/--force is not a substitute for the task-bound gate,
-        # candidate SHA binding, or semantic operation allowlist.  Read-only
-        # commands and ordinary tasks remain on the existing path.
-        if env_type == "local":
-            governed_task_id = (os.environ.get("HERMES_KANBAN_TASK") or task_id or "").strip()
+        # candidate SHA binding, or semantic operation allowlist.  Safe
+        # read-only Git commands return no mutation classification and do not
+        # open the board database; every classified mutation is fail-closed
+        # when its task/run/policy context is absent, including non-local envs.
+        from hermes_cli.recovery_governance import classify_git_mutation
+        if classify_git_mutation(command) is not None:
+            governed_task_id = str(
+                os.environ.get("HERMES_KANBAN_TASK") or task_id or ""
+            ).strip() or None
             governed_run_raw = os.environ.get("HERMES_KANBAN_RUN_ID", "").strip()
-            if governed_task_id and governed_run_raw:
-                try:
-                    governed_run_id = int(governed_run_raw)
-                    effective_cwd = _resolve_command_cwd(
-                        workdir=workdir,
-                        default_cwd=cwd,
-                        session_key=session_key,
+            try:
+                governed_run_id = int(governed_run_raw) if governed_run_raw else None
+                effective_cwd = _resolve_command_cwd(
+                    workdir=workdir,
+                    default_cwd=cwd,
+                    session_key=session_key,
+                    env_type=env_type,
+                )
+                from hermes_cli import kanban_db as _governance_kb
+                from hermes_cli.recovery_governance import (
+                    MutationDenied, prepare_terminal_mutation,
+                )
+                with _governance_kb.connect_closing() as _governance_conn:
+                    prepare_terminal_mutation(
+                        _governance_conn,
+                        task_id=governed_task_id,
+                        run_id=governed_run_id,
+                        command=command,
+                        cwd=effective_cwd,
                         env_type=env_type,
                     )
-                    from hermes_cli import kanban_db as _governance_kb
-                    from hermes_cli.recovery_governance import (
-                        MutationDenied, prepare_terminal_mutation,
-                    )
-                    with _governance_kb.connect_closing() as _governance_conn:
-                        prepare_terminal_mutation(
-                            _governance_conn,
-                            task_id=governed_task_id,
-                            run_id=governed_run_id,
-                            command=command,
-                            cwd=effective_cwd,
-                        )
-                except (MutationDenied, ValueError) as exc:
-                    logger.warning(
-                        "Blocked governed terminal mutation: %s",
-                        _safe_command_preview(command),
-                    )
-                    return json.dumps({
-                        "output": "",
-                        "exit_code": 1,
-                        "error": f"Governance denied: {exc}",
-                        "status": "blocked",
-                    }, ensure_ascii=False)
+            except (MutationDenied, ValueError) as exc:
+                logger.warning(
+                    "Blocked governed terminal mutation: %s",
+                    _safe_command_preview(command),
+                )
+                return json.dumps({
+                    "output": "",
+                    "exit_code": 1,
+                    "error": f"Governance denied: {exc}",
+                    "status": "blocked",
+                }, ensure_ascii=False)
 
         # Prepare command for execution
         pty_disabled_reason = None

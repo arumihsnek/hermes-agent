@@ -2255,6 +2255,23 @@ KANBAN_CREATE_SCHEMA = {
                     "'running', which preserves the usual dispatch path."
                 ),
             },
+            "operation": {
+                "type": "string",
+                "enum": ["recovery", "update", "deploy", "restart", "promotion", "traffic_switch", "git_mutation"],
+                "description": "Risk-classified operation; governed operations require exact candidate identity and typed authority.",
+            },
+            "from_sha": {
+                "type": "string",
+                "description": "Exact 40-hex source Git commit for a governed operation.",
+            },
+            "to_sha": {
+                "type": "string",
+                "description": "Exact 40-hex target Git commit for a governed operation.",
+            },
+            "authority_gate": {
+                "type": "string",
+                "description": "Canonical machine Human Gate id; comments are not executable authority.",
+            },
             "skills": {
                 "type": "array",
                 "items": {"type": "string"},

@@ -9,9 +9,12 @@ been materialized into the canonical authorization table is executable.
 from __future__ import annotations
 
 import json
+import hashlib
+import os
 import re
 import secrets
 import sqlite3
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +27,7 @@ SIDE_EFFECT_STARTED = "SIDE_EFFECT_STARTED"
 COMPLETED = "COMPLETED"
 
 AUTH_VERSION = 1
+DEFAULT_AUTH_TTL_SECONDS = 900
 SIDE_EFFECTFUL_OPERATIONS = frozenset({
     "recovery", "update", "deploy", "restart", "promotion",
     "traffic_switch", "git_mutation",
@@ -148,8 +152,8 @@ def ensure_governance_schema(conn: sqlite3.Connection) -> None:
 
 def install_mutation_policy(conn: sqlite3.Connection, policy: MutationPolicy) -> None:
     """Persist the exact executor allowlist bound to one task and gate."""
-    validate_declared_sha(policy.from_sha, authoritative=True)
-    validate_declared_sha(policy.to_sha, authoritative=True)
+    validate_declared_sha(policy.from_sha, authoritative=True, repo=policy.repo)
+    validate_declared_sha(policy.to_sha, authoritative=True, repo=policy.repo)
     gate = conn.execute(
         "SELECT nonce, task_id, gate_id, consumption_state, revoked_at FROM recovery_authorizations WHERE gate_id=?",
         (policy.gate_id,),
@@ -194,20 +198,52 @@ def load_mutation_policy(conn: sqlite3.Connection, task_id: str) -> MutationPoli
     )
 
 
-def validate_declared_sha(value: Optional[str], *, authoritative: bool) -> ShaValidation:
+def validate_declared_sha(
+    value: Optional[str], *, authoritative: bool,
+    repo: Optional[str | Path] = None,
+    expected_type: str = "commit",
+) -> ShaValidation:
     text = str(value or "").strip()
     valid = bool(_FULL_SHA.fullmatch(text))
     if authoritative and not valid:
         raise ValueError("authoritative git/evidence SHA must be exactly 40 hexadecimal characters")
+    if not valid:
+        return ShaValidation(
+            value=text, valid=False, authoritative=False,
+            reason="malformed_or_truncated_sha",
+        )
+    if repo is None:
+        return ShaValidation(value=text, valid=True, authoritative=authoritative)
+    try:
+        probe = subprocess.run(
+            ["git", "-C", str(Path(repo).resolve()), "cat-file", "-t", text],
+            check=False, capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        if authoritative:
+            raise ValueError("authoritative git object resolution failed") from exc
+        return ShaValidation(value=text, valid=False, authoritative=False, reason="unknown_git_object")
+    if probe.returncode != 0:
+        if authoritative:
+            raise ValueError("authoritative SHA is not an existing Git object")
+        return ShaValidation(value=text, valid=False, authoritative=False, reason="unknown_git_object")
+    object_type = probe.stdout.strip()
+    if expected_type and object_type != expected_type:
+        if authoritative:
+            raise ValueError(f"authoritative SHA must resolve to a {expected_type}")
+        return ShaValidation(value=text, valid=False, authoritative=False, reason="wrong_git_object_type")
     return ShaValidation(
         value=text,
         valid=valid,
-        authoritative=authoritative and valid,
-        reason=None if valid else "malformed_or_truncated_sha",
+        authoritative=authoritative,
+        reason=None,
     )
 
 
-def validate_run_metadata(metadata: Optional[dict[str, Any]], *, authoritative: bool = True) -> Optional[dict[str, Any]]:
+def validate_run_metadata(
+    metadata: Optional[dict[str, Any]], *, authoritative: bool = True,
+    repo: Optional[str | Path] = None,
+) -> Optional[dict[str, Any]]:
     """Validate Git/evidence identities while keeping historical rows readable.
 
     New writers fail closed for ``head_after`` and explicit candidate SHA
@@ -225,9 +261,11 @@ def validate_run_metadata(metadata: Optional[dict[str, Any]], *, authoritative: 
     for key in ("head_after", "candidate_from_sha", "candidate_to_sha"):
         if key not in result or result[key] in (None, ""):
             continue
-        checked = validate_declared_sha(result[key], authoritative=authoritative)
+        checked = validate_declared_sha(
+            result[key], authoritative=authoritative, repo=repo,
+        )
         if not checked.valid:
-            flags.append(f"{key}:malformed_or_truncated_sha")
+            flags.append(f"{key}:{checked.reason or 'invalid_git_identity'}")
     if flags:
         result["_governance_flags"] = flags
     return result
@@ -256,30 +294,61 @@ def materialize_human_gate(
         raise ValueError("gate_id, scope, task_id, and authority_ref are required")
     if not isinstance(provenance, dict) or provenance.get("validated") is not True:
         raise ValueError("human evidence provenance must explicitly be marked validated")
-    if candidate_from_sha is not None:
-        validate_declared_sha(candidate_from_sha, authoritative=True)
-    if candidate_to_sha is not None:
-        validate_declared_sha(candidate_to_sha, authoritative=True)
     now = int(time.time()) if issued_at is None else int(issued_at)
-    if expires_at is not None and int(expires_at) <= now:
+    expiry = int(expires_at) if expires_at is not None else now + DEFAULT_AUTH_TTL_SECONDS
+    if expiry <= now:
         raise ValueError("authorization expiry must be in the future")
     nonce = nonce or secrets.token_urlsafe(24)
     payload = json.dumps(provenance, sort_keys=True, separators=(",", ":"))
-    conn.execute(
-        """INSERT INTO recovery_authorizations(
-            gate_id, decision, scope, task_id, candidate_from_sha,
-            candidate_to_sha, authority_ref, review_run_id, nonce,
-            issued_at, expires_at, consumption_state, authorization_version,
-            provenance
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (gate_id, decision, scope, task_id, candidate_from_sha, candidate_to_sha,
-         authority_ref, review_run_id, nonce, now, expires_at, AUTHORIZED,
-         AUTH_VERSION, payload),
-    )
-    # Binding is explicit and durable.  A comment itself never writes this
-    # column; the caller must invoke this validated materialization primitive.
-    conn.execute("UPDATE tasks SET authority_gate_id=? WHERE id=?", (gate_id, task_id))
-    return gate_id
+
+    def work() -> str:
+        task = conn.execute(
+            "SELECT id, governance_operation, candidate_from_sha, candidate_to_sha, authority_gate_id "
+            "FROM tasks WHERE id=?", (task_id,),
+        ).fetchone()
+        if task is None:
+            raise ValueError("authority task does not exist")
+        operation = normalize_operation(task["governance_operation"])
+        if is_side_effectful_operation(operation):
+            if not candidate_from_sha or not candidate_to_sha:
+                raise ValueError("candidate identity is required for governed authority")
+            if not task["candidate_from_sha"] or not task["candidate_to_sha"]:
+                raise ValueError("task candidate identity is missing")
+            if task["candidate_from_sha"] != candidate_from_sha or task["candidate_to_sha"] != candidate_to_sha:
+                raise ValueError("gate/task candidate mismatch")
+        if candidate_from_sha is not None:
+            validate_declared_sha(candidate_from_sha, authoritative=True)
+        if candidate_to_sha is not None:
+            validate_declared_sha(candidate_to_sha, authoritative=True)
+        if task["authority_gate_id"] and task["authority_gate_id"] != gate_id:
+            raise ValueError("task is already bound to a different gate")
+        try:
+            conn.execute(
+                """INSERT INTO recovery_authorizations(
+                    gate_id, decision, scope, task_id, candidate_from_sha,
+                    candidate_to_sha, authority_ref, review_run_id, nonce,
+                    issued_at, expires_at, consumption_state, authorization_version,
+                    provenance
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (gate_id, decision, scope, task_id, candidate_from_sha, candidate_to_sha,
+                 authority_ref, review_run_id, nonce, now, expiry, AUTHORIZED,
+                 AUTH_VERSION, payload),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("authority_nonce_conflict") from exc
+        cur = conn.execute(
+            "UPDATE tasks SET authority_gate_id=? WHERE id=? AND authority_gate_id IS NULL",
+            (gate_id, task_id),
+        )
+        if cur.rowcount != 1:
+            raise ValueError("task authority binding failed")
+        return gate_id
+
+    from hermes_cli.kanban_db import write_txn
+    if getattr(conn, "in_transaction", False):
+        return work()
+    with write_txn(conn):
+        return work()
 
 
 def revoke_authorization(conn: sqlite3.Connection, gate_id: str, *, reason: str) -> bool:
@@ -332,6 +401,8 @@ def authority_status(
         return False, "authority_missing"
     if gate["revoked_at"] is not None:
         return False, "authority_revoked"
+    if int(gate["authorization_version"] or 0) != AUTH_VERSION:
+        return False, "authority_version_mismatch"
     if gate["expires_at"] is not None and int(gate["expires_at"]) <= int(time.time()):
         return False, "authority_expired"
     if gate["consumption_state"] != AUTHORIZED:
@@ -341,11 +412,25 @@ def authority_status(
         return False, "authority_scope_mismatch"
     expected_from = from_sha or row["candidate_from_sha"]
     expected_to = to_sha or row["candidate_to_sha"]
-    if expected_from is not None and gate["candidate_from_sha"] != expected_from:
+    if expected_from is None or expected_to is None:
+        return False, "authority_candidate_missing"
+    if gate["candidate_from_sha"] != expected_from:
         return False, "authority_candidate_mismatch"
-    if expected_to is not None and gate["candidate_to_sha"] != expected_to:
+    if gate["candidate_to_sha"] != expected_to:
         return False, "authority_candidate_mismatch"
     return True, None
+
+
+def ready_transition_status(conn: sqlite3.Connection, task_id: str) -> tuple[bool, Optional[str]]:
+    """Single fail-closed invariant for entering a claimable READY state."""
+    row = conn.execute(
+        "SELECT explicit_blocked FROM tasks WHERE id=?", (task_id,)
+    ).fetchone()
+    if row is None:
+        return False, "task_missing"
+    if bool(row["explicit_blocked"]):
+        return False, "explicit_blocked"
+    return authority_status(conn, task_id)
 
 
 def _reserve_in_txn(conn: sqlite3.Connection, task_id: str, run_id: Optional[int]) -> bool:
@@ -437,6 +522,9 @@ def can_retry_task(conn: sqlite3.Connection, task_id: str) -> bool:
     row = _task_row(conn, task_id)
     if row is None or not is_side_effectful_operation(row["governance_operation"]):
         return True
+    ok, _ = authority_status(conn, task_id)
+    if not ok:
+        return False
     gate = conn.execute("SELECT consumption_state, revoked_at FROM recovery_authorizations WHERE gate_id=?", (row["authority_gate_id"],)).fetchone()
     return bool(gate and gate["revoked_at"] is None and gate["consumption_state"] == AUTHORIZED)
 
@@ -467,6 +555,11 @@ def classify_git_mutation(command: str) -> Optional[str]:
     text = str(command or "").lower()
     if not re.search(r"(?:^|[;&|\n(])\s*(?:sudo\s+)?git\s+", text):
         return None
+    if re.search(
+        r"\bgit\s+(?:status|log|show|diff|rev-parse|branch|ls-files|cat-file|describe|remote)\b",
+        text,
+    ):
+        return None
     if re.search(r"\bgit\s+read-tree\b", text):
         return "read_tree"
     if re.search(r"\bgit\s+update-ref\b", text):
@@ -489,7 +582,8 @@ def classify_git_mutation(command: str) -> Optional[str]:
 
 
 def prepare_terminal_mutation(
-    conn: sqlite3.Connection, *, task_id: str, run_id: int, command: str, cwd: str,
+    conn: sqlite3.Connection, *, task_id: Optional[str], run_id: Optional[int],
+    command: str, cwd: str, env_type: str = "local",
 ) -> Optional[str]:
     """Real terminal preflight for governed worker Git commands.
 
@@ -500,9 +594,15 @@ def prepare_terminal_mutation(
     operation = classify_git_mutation(command)
     if operation is None:
         return None
+    if env_type != "local":
+        raise MutationDenied("non_local_governed_mutation")
+    if not task_id or run_id is None:
+        raise MutationDenied("governance_context_missing")
     row = _task_row(conn, task_id)
-    if row is None or not is_side_effectful_operation(row["governance_operation"]):
-        return None
+    if row is None:
+        raise MutationDenied("governed_task_missing")
+    if not is_side_effectful_operation(row["governance_operation"]):
+        raise MutationDenied("governed_operation_missing")
     policy = load_mutation_policy(conn, task_id)
     repo = str(Path(cwd).resolve())
     if repo != str(Path(policy.repo).resolve()):
@@ -519,6 +619,10 @@ def prepare_terminal_mutation(
     target = declared[-1] if declared else ""
     if not target:
         raise MutationDenied("mutation_target_sha_missing")
+    try:
+        validate_declared_sha(target, authoritative=True, repo=repo)
+    except ValueError as exc:
+        raise MutationDenied("mutation_target_sha_invalid") from exc
     enforce_mutation(policy, operation=operation, repo=repo, from_sha=current, to_sha=target)
     if not mark_side_effect_started(conn, task_id, run_id=run_id, operation=operation):
         raise MutationDenied("authority_not_reserved")
@@ -568,6 +672,99 @@ def _pins_dir(root: Path) -> Path:
     return Path(root).resolve() / ".pins"
 
 
+_PIN_LEDGER_NAME = "events.jsonl"
+
+
+def _event_hash(event: dict[str, Any]) -> str:
+    body = {key: value for key, value in event.items() if key != "event_hash"}
+    encoded = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _read_pin_ledger(root: Path) -> Optional[tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]]:
+    pins = _pins_dir(root)
+    if not pins.exists():
+        return ([], {})
+    if not pins.is_dir():
+        return None
+    entries = list(pins.iterdir())
+    unknown = [entry for entry in entries if entry.name != _PIN_LEDGER_NAME]
+    if unknown:
+        return None
+    ledger = pins / _PIN_LEDGER_NAME
+    if not ledger.exists():
+        return ([], {})
+    events: list[dict[str, Any]] = []
+    active: dict[str, dict[str, Any]] = {}
+    previous_hash: Optional[str] = None
+    try:
+        for raw in ledger.read_text(encoding="utf-8").splitlines():
+            if not raw.strip():
+                return None
+            event = json.loads(raw)
+            if not isinstance(event, dict):
+                return None
+            sid = _safe_snapshot_id(event.get("snapshot_id"))
+            if event.get("previous_hash") != previous_hash:
+                return None
+            if event.get("event_hash") != _event_hash(event):
+                return None
+            if not event.get("event_id") or not event.get("event_type"):
+                return None
+            kind = event["event_type"]
+            if kind in {"PIN_CREATED", "PIN_RENEWED"}:
+                if not event.get("reason") or not event.get("owner") or not event.get("reference"):
+                    return None
+                active[sid] = event
+            elif kind == "PIN_RETIRED":
+                if sid not in active:
+                    return None
+                active.pop(sid)
+            else:
+                return None
+            events.append(event)
+            previous_hash = event["event_hash"]
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+    return events, active
+
+
+def _append_pin_event(
+    root: Path, *, event_type: str, snapshot_id: str, reason: str,
+    owner: str, reference: str, expires_at: Optional[int],
+    manifest_hash: Optional[str], created_at: Optional[int] = None,
+) -> Path:
+    base = Path(root).resolve()
+    pins = _pins_dir(base)
+    pins.mkdir(parents=True, exist_ok=True)
+    ledger_state = _read_pin_ledger(base)
+    if ledger_state is None:
+        raise SnapshotPinError("malformed snapshot pin ledger")
+    events, _ = ledger_state
+    event: dict[str, Any] = {
+        "event_id": secrets.token_hex(16),
+        "event_type": event_type,
+        "snapshot_id": _safe_snapshot_id(snapshot_id),
+        "reason": str(reason),
+        "owner": str(owner),
+        "reference": str(reference),
+        "created_at": int(time.time()) if created_at is None else int(created_at),
+        "expires_at": expires_at,
+        "manifest_hash": manifest_hash,
+        "previous_hash": events[-1]["event_hash"] if events else None,
+    }
+    event["event_hash"] = _event_hash(event)
+    ledger = pins / _PIN_LEDGER_NAME
+    try:
+        with ledger.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        raise SnapshotPinError("snapshot pin ledger append failed") from exc
+    return ledger
+
+
 def pin_snapshot(root: Path, snapshot_id: str, *, reason: str, owner: str, reference: str,
                  created_at: Optional[int] = None, expires_at: Optional[int] = None,
                  manifest_hash: Optional[str] = None) -> Path:
@@ -578,55 +775,39 @@ def pin_snapshot(root: Path, snapshot_id: str, *, reason: str, owner: str, refer
         raise SnapshotPinError("snapshot identity does not resolve beneath snapshot root")
     if not reason or not owner or not reference:
         raise SnapshotPinError("pin reason, owner, and reference are required")
-    pins = _pins_dir(base)
-    pins.mkdir(parents=True, exist_ok=True)
-    path = pins / f"{sid}.json"
-    payload = {
-        "snapshot_id": sid, "reason": reason, "owner": owner, "reference": reference,
-        "created_at": int(time.time()) if created_at is None else int(created_at),
-        "expires_at": expires_at, "manifest_hash": manifest_hash, "retired_at": None,
-    }
-    tmp = path.with_suffix(".json.partial")
-    tmp.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
-    return path
+    return _append_pin_event(
+        base, event_type="PIN_CREATED", snapshot_id=sid, reason=reason,
+        owner=owner, reference=reference, expires_at=expires_at,
+        manifest_hash=manifest_hash, created_at=created_at,
+    )
 
 
 def pinned_snapshot_ids(root: Path) -> Optional[set[str]]:
     """Return active pins; None means malformed pin state and prune must stop."""
-    pins = _pins_dir(Path(root))
-    if not pins.exists():
-        return set()
+    state = _read_pin_ledger(Path(root).resolve())
+    if state is None:
+        return None
+    _, active_events = state
     active: set[str] = set()
     now = int(time.time())
-    try:
-        for path in pins.glob("*.json"):
-            data = json.loads(path.read_text(encoding="utf-8"))
-            sid = _safe_snapshot_id(data.get("snapshot_id"))
-            if data.get("retired_at") is not None:
-                continue
-            expiry = data.get("expires_at")
-            if expiry is not None and int(expiry) <= now:
-                continue
-            if not data.get("reason") or not data.get("owner") or not data.get("reference"):
-                return None
+    for sid, event in active_events.items():
+        expiry = event.get("expires_at")
+        if expiry is None or int(expiry) > now:
             active.add(sid)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        return None
     return active
 
 
 def retire_snapshot_pin(root: Path, snapshot_id: str, *, reason: str) -> None:
     sid = _safe_snapshot_id(snapshot_id)
-    path = _pins_dir(Path(root)) / f"{sid}.json"
-    if not path.exists():
+    state = _read_pin_ledger(Path(root).resolve())
+    if state is None:
+        raise SnapshotPinError("malformed snapshot pin ledger")
+    _, active = state
+    data = active.get(sid)
+    if data is None:
         raise SnapshotPinError("snapshot pin not found")
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
-        raise SnapshotPinError("malformed snapshot pin") from exc
-    data["retired_at"] = int(time.time())
-    data["retirement_reason"] = reason
-    tmp = path.with_suffix(".json.partial")
-    tmp.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    _append_pin_event(
+        Path(root), event_type="PIN_RETIRED", snapshot_id=sid, reason=reason,
+        owner=str(data["owner"]), reference=str(data["reference"]),
+        expires_at=data.get("expires_at"), manifest_hash=data.get("manifest_hash"),
+    )

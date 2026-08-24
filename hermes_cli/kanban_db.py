@@ -3511,8 +3511,10 @@ def create_task(
                 explicit_blocked = 1 if initial_status == "blocked" else 0
                 authority_reason = None
                 if is_side_effectful_operation(operation):
+                    if not candidate_from_sha or not candidate_to_sha:
+                        authority_reason = "authority_candidate_missing"
                     gate_ok = False
-                    if authority_gate_id:
+                    if authority_gate_id and authority_reason is None:
                         gate = conn.execute(
                             "SELECT task_id, decision, candidate_from_sha, candidate_to_sha, "
                             "consumption_state, revoked_at, expires_at "
@@ -3594,7 +3596,7 @@ def create_task(
                         operation,
                         candidate_from_sha,
                         candidate_to_sha,
-                        authority_gate_id if authority_reason is None else None,
+                        authority_gate_id,
                         explicit_blocked,
                     ),
                 )
@@ -4416,7 +4418,8 @@ def _end_run(
     """
     now = int(time.time())
     from hermes_cli.recovery_governance import validate_run_metadata
-    metadata = validate_run_metadata(metadata, authoritative=True)
+    metadata_repo = metadata.get("repo") if isinstance(metadata, dict) else None
+    metadata = validate_run_metadata(metadata, authoritative=True, repo=metadata_repo)
     row = conn.execute(
         "SELECT current_run_id FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
@@ -4492,7 +4495,8 @@ def _synthesize_ended_run(
     """
     now = int(time.time())
     from hermes_cli.recovery_governance import validate_run_metadata
-    metadata = validate_run_metadata(metadata, authoritative=True)
+    metadata_repo = metadata.get("repo") if isinstance(metadata, dict) else None
+    metadata = validate_run_metadata(metadata, authoritative=True, repo=metadata_repo)
     trow = conn.execute(
         "SELECT assignee, current_step_key FROM tasks WHERE id = ?",
         (task_id,),
@@ -4647,9 +4651,11 @@ def recompute_ready(
                 # legitimate exit (it emits ``"unblocked"`` which flips
                 # this predicate back).
                 continue
-            from hermes_cli.recovery_governance import authority_status, is_side_effectful_operation
+            from hermes_cli.recovery_governance import (
+                is_side_effectful_operation, ready_transition_status,
+            )
             if is_side_effectful_operation(row["governance_operation"]):
-                ok, reason = authority_status(conn, task_id)
+                ok, reason = ready_transition_status(conn, task_id)
                 if not ok:
                     conn.execute(
                         "UPDATE tasks SET status='blocked', explicit_blocked=1 WHERE id=?",
@@ -5004,7 +5010,16 @@ def _retry_status_for_run(
         payload = {}
     if not isinstance(payload, dict):
         payload = {}
-    return "review" if payload.get("source_status") == "review" else "ready"
+    proposed = "review" if payload.get("source_status") == "review" else "ready"
+    if proposed == "ready":
+        # Every reclaim/retry path funnels through this helper.  Do not let a
+        # revoked, expired, consumed, explicitly-blocked, or candidate-
+        # mismatched governed task re-enter the claimable phase.
+        from hermes_cli.recovery_governance import ready_transition_status
+        ready, _ = ready_transition_status(conn, task_id)
+        if not ready:
+            return "blocked"
+    return proposed
 
 
 def goal_run_status(
@@ -6876,6 +6891,12 @@ def request_changes(
             reviewer = None
 
         new_status = _landing_status_after_parents(conn, task_id)
+        authority_block_reason = None
+        if new_status == "ready":
+            from hermes_cli.recovery_governance import authority_status
+            authority_ok, authority_block_reason = authority_status(conn, task_id)
+            if not authority_ok:
+                new_status = "blocked"
         # NOTE: consecutive_failures is deliberately PRESERVED (neither
         # reset nor incremented). Review transitions are not evidence the
         # pathology cleared — only complete_task's success path resets the
@@ -6884,13 +6905,14 @@ def request_changes(
             """
             UPDATE tasks
                SET status = ?,
+                   explicit_blocked = CASE WHEN ? = 'blocked' THEN 1 ELSE explicit_blocked END,
                    assignee = COALESCE(?, assignee),
                    claim_lock = NULL,
                    claim_expires = NULL,
                    worker_pid = NULL
              WHERE id = ? AND status = 'running' AND current_run_id = ?
             """,
-            (new_status, implementer, task_id, int(current_run_id)),
+            (new_status, new_status, implementer, task_id, int(current_run_id)),
         )
         if cur.rowcount != 1:
             return False, "task changed during review handoff"
@@ -6979,6 +7001,16 @@ def promote_task(
         return True, None
 
     with write_txn(conn):
+        from hermes_cli.recovery_governance import ready_transition_status
+        ready_ok, ready_reason = ready_transition_status(conn, task_id)
+        if not ready_ok:
+            conn.execute(
+                "UPDATE tasks SET status='blocked', explicit_blocked=1 "
+                "WHERE id=? AND status IN ('todo', 'blocked')",
+                (task_id,),
+            )
+            _append_event(conn, task_id, "authority_blocked", {"reason": ready_reason})
+            return False, ready_reason
         upd = conn.execute(
             "UPDATE tasks SET status = 'ready', explicit_blocked = 0 "
             "WHERE id = ? AND status IN ('todo', 'blocked')",
@@ -7058,7 +7090,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
     now = int(time.time())
     with write_txn(conn):
         current = conn.execute(
-            "SELECT status FROM tasks WHERE id = ?",
+            "SELECT status, governance_operation FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         resume_status = (
@@ -7077,6 +7109,14 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
             if landing_status == "ready" and resume_status == "review"
             else landing_status
         )
+        authority_block_reason = None
+        from hermes_cli.recovery_governance import authority_status, is_side_effectful_operation
+        if landing_status == "ready" and is_side_effectful_operation(
+            current["governance_operation"] if current else None
+        ):
+            authority_ok, authority_block_reason = authority_status(conn, task_id)
+            if not authority_ok:
+                new_status = "blocked"
         # NOTE: deliberately does NOT touch ``block_recurrences`` or
         # ``block_kind``. Resetting the recurrence counter on unblock is exactly
         # the amnesia that let a cron unblock → worker re-block loop run
@@ -7090,9 +7130,9 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         cur = conn.execute(
             "UPDATE tasks SET status = ?, current_run_id = NULL, "
             "consecutive_failures = 0, last_failure_error = NULL, "
-            "explicit_blocked = 0 "
+            "explicit_blocked = ? "
             "WHERE id = ? AND status IN ('blocked', 'scheduled')",
-            (new_status, task_id),
+            (new_status, 1 if authority_block_reason else 0, task_id),
         )
         if cur.rowcount != 1:
             return False
@@ -7104,6 +7144,11 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
                 else None
             ),
         )
+        if authority_block_reason:
+            _append_event(
+                conn, task_id, "authority_blocked", {"reason": authority_block_reason},
+            )
+            return False
         return True
 
 
@@ -7128,6 +7173,12 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
             note="invariant recovery on review reopen",
         )
         new_status = _landing_status_after_parents(conn, task_id)
+        authority_block_reason = None
+        if new_status == "ready":
+            from hermes_cli.recovery_governance import authority_status
+            authority_ok, authority_block_reason = authority_status(conn, task_id)
+            if not authority_ok:
+                new_status = "blocked"
         review_event = conn.execute(
             "SELECT payload FROM task_events "
             "WHERE task_id = ? AND kind = 'review_requested' "
@@ -7147,13 +7198,14 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
             implementer = None
         assignee_sql = ", assignee = ?" if implementer else ""
         params: tuple[Any, ...] = (
-            (new_status, implementer, task_id)
+            (new_status, 1 if authority_block_reason else 0, implementer, task_id)
             if implementer
-            else (new_status, task_id)
+            else (new_status, 1 if authority_block_reason else 0, task_id)
         )
         cur = conn.execute(
             "UPDATE tasks SET status = ?, current_run_id = NULL, "
-            "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL "
+            "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, "
+            "explicit_blocked = ? "
             # consecutive_failures deliberately PRESERVED: review reopen is
             # not a success signal; only complete_task resets the breaker
             # counter (mirrors unblock_task, #35072).
@@ -7172,6 +7224,11 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
             "review_reopened",
             payload if payload != {"status": "ready"} else None,
         )
+        if authority_block_reason:
+            _append_event(
+                conn, task_id, "authority_blocked", {"reason": authority_block_reason},
+            )
+            return False
         return True
 
 
@@ -8879,13 +8936,14 @@ def reconcile_orphaned_running(
             )
             continue
         with write_txn(conn):
+            retry_status = _retry_status_for_run(conn, tid)
             cur = conn.execute(
-                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+                "UPDATE tasks SET status = ?, explicit_blocked = CASE WHEN ? = 'blocked' THEN 1 ELSE explicit_blocked END, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, "
                 "last_heartbeat_at = NULL "
                 "WHERE id = ? AND status = 'running' "
                 "  AND claim_lock IS ? AND claim_expires IS ?",
-                (tid, row["claim_lock"], row["claim_expires"]),
+                (retry_status, retry_status, tid, row["claim_lock"], row["claim_expires"]),
             )
             if cur.rowcount != 1:
                 continue
@@ -8898,6 +8956,7 @@ def reconcile_orphaned_running(
                 ),
                 "worker_pid": int(pid) if pid else None,
                 "now": now,
+                "retry_status": retry_status,
             }
             run_id = _end_run(
                 conn, tid,
