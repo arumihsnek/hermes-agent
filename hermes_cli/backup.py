@@ -1893,6 +1893,16 @@ def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> int:
     if not root.exists():
         return 0
 
+    # A review/rollback/recovery baseline is an explicit durable lease, not a
+    # best-effort hint.  Malformed pin metadata fails closed by skipping the
+    # entire prune pass, preserving all generations until an operator repairs
+    # the pin ledger.
+    from hermes_cli.recovery_governance import pinned_snapshot_ids
+    pinned = pinned_snapshot_ids(root)
+    if pinned is None:
+        logger.error("Skipping quick-snapshot prune: malformed pin metadata under %s", root)
+        return 0
+
     dirs = sorted(
         (
             d
@@ -1904,7 +1914,8 @@ def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> int:
     )
 
     deleted = 0
-    for d in dirs[keep:]:
+    deleted_candidates = [d for d in dirs[keep:] if d.name not in pinned]
+    for d in deleted_candidates:
         try:
             shutil.rmtree(d)
             deleted += 1

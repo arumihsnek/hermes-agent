@@ -1141,6 +1141,11 @@ class Task:
     # Unblock-loop counter. See the column comment in SCHEMA_SQL and
     # ``BLOCK_RECURRENCE_LIMIT``. Reset only on successful completion.
     block_recurrences: int = 0
+    governance_operation: Optional[str] = None
+    candidate_from_sha: Optional[str] = None
+    candidate_to_sha: Optional[str] = None
+    authority_gate_id: Optional[str] = None
+    explicit_blocked: bool = False
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Task":
@@ -1234,6 +1239,21 @@ class Task:
                 int(row["block_recurrences"])
                 if "block_recurrences" in keys and row["block_recurrences"] is not None
                 else 0
+            ),
+            governance_operation=(
+                row["governance_operation"] if "governance_operation" in keys else None
+            ),
+            candidate_from_sha=(
+                row["candidate_from_sha"] if "candidate_from_sha" in keys else None
+            ),
+            candidate_to_sha=(
+                row["candidate_to_sha"] if "candidate_to_sha" in keys else None
+            ),
+            authority_gate_id=(
+                row["authority_gate_id"] if "authority_gate_id" in keys else None
+            ),
+            explicit_blocked=(
+                bool(row["explicit_blocked"]) if "explicit_blocked" in keys else False
             ),
         )
 
@@ -2456,6 +2476,12 @@ def connect(
                     # stale PRAGMA snapshots during gateway startup.
                     conn.executescript(SCHEMA_SQL)
                     _migrate_add_optional_columns(conn)
+                    # Recovery governance is additive and contextual: ordinary
+                    # legacy tasks remain readable/runnable, while risky task
+                    # classes gain a durable authority edge and reservation
+                    # ledger before the dispatcher can claim them.
+                    from hermes_cli.recovery_governance import ensure_governance_schema
+                    ensure_governance_schema(conn)
                     _INITIALIZED_PATHS.add(resolved)
         except Exception:
             conn.close()
@@ -3180,6 +3206,10 @@ def create_task(
     goal_max_turns: Optional[int] = None,
     initial_status: str = "running",
     session_id: Optional[str] = None,
+    operation: Optional[str] = None,
+    candidate_from_sha: Optional[str] = None,
+    candidate_to_sha: Optional[str] = None,
+    authority_gate_id: Optional[str] = None,
     board: Optional[str] = None,
     project_id: Optional[str] = None,
     project_source_task_id: Optional[str] = None,
@@ -3226,6 +3256,14 @@ def create_task(
     model_override = (model_override or "").strip() or None
     provider_override = (provider_override or "").strip() or None
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
+    from hermes_cli.recovery_governance import (
+        is_side_effectful_operation, normalize_operation, validate_declared_sha,
+    )
+    operation = normalize_operation(operation)
+    if candidate_from_sha is not None:
+        validate_declared_sha(candidate_from_sha, authoritative=True)
+    if candidate_to_sha is not None:
+        validate_declared_sha(candidate_to_sha, authoritative=True)
     if provider_override and not model_override:
         raise ValueError("provider_override requires a model_override")
     assignee = _canonical_assignee(assignee)
@@ -3470,6 +3508,33 @@ def create_task(
                     if missing:
                         raise ValueError(f"unknown parent task(s): {', '.join(missing)}")
 
+                explicit_blocked = 1 if initial_status == "blocked" else 0
+                authority_reason = None
+                if is_side_effectful_operation(operation):
+                    gate_ok = False
+                    if authority_gate_id:
+                        gate = conn.execute(
+                            "SELECT task_id, decision, candidate_from_sha, candidate_to_sha, "
+                            "consumption_state, revoked_at, expires_at "
+                            "FROM recovery_authorizations WHERE gate_id=?",
+                            (authority_gate_id,),
+                        ).fetchone()
+                        gate_ok = bool(
+                            gate and gate["task_id"] == task_id
+                            and gate["decision"] == "YES"
+                            and gate["revoked_at"] is None
+                            and gate["consumption_state"] == "AUTHORIZED"
+                            and (gate["expires_at"] is None or int(gate["expires_at"]) > int(time.time()))
+                            and (candidate_from_sha is None or gate["candidate_from_sha"] == candidate_from_sha)
+                            and (candidate_to_sha is None or gate["candidate_to_sha"] == candidate_to_sha)
+                        )
+                        if not gate_ok:
+                            authority_reason = "authority_candidate_mismatch"
+                    if not gate_ok:
+                        authority_reason = authority_reason or "authority_missing"
+                        task_status = "blocked"
+                        explicit_blocked = 1
+
                 # Project-linked worktree: a fresh worktree dir under the repo
                 # plus a deterministic branch (project slug + task id). Together
                 # these kill the random ``wt/<task-id>`` worker fallback and the
@@ -3497,8 +3562,10 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id,
+                        governance_operation, candidate_from_sha, candidate_to_sha,
+                        authority_gate_id, explicit_blocked
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -3524,6 +3591,11 @@ def create_task(
                         1 if goal_mode else 0,
                         int(goal_max_turns) if goal_max_turns is not None else None,
                         session_id,
+                        operation,
+                        candidate_from_sha,
+                        candidate_to_sha,
+                        authority_gate_id if authority_reason is None else None,
+                        explicit_blocked,
                     ),
                 )
                 for pid in parents:
@@ -3552,6 +3624,8 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        "governance_operation": operation,
+                        "authority_reason": authority_reason,
                     },
                 )
                 _inherit_notify_subs(conn, task_id, parents, created_at=now)
@@ -4341,6 +4415,8 @@ def _end_run(
     task that was never claimed).
     """
     now = int(time.time())
+    from hermes_cli.recovery_governance import validate_run_metadata
+    metadata = validate_run_metadata(metadata, authoritative=True)
     row = conn.execute(
         "SELECT current_run_id FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
@@ -4410,6 +4486,8 @@ def _synthesize_ended_run(
     function does NOT touch the tasks row.
     """
     now = int(time.time())
+    from hermes_cli.recovery_governance import validate_run_metadata
+    metadata = validate_run_metadata(metadata, authoritative=True)
     trow = conn.execute(
         "SELECT assignee, current_step_key FROM tasks WHERE id = ?",
         (task_id,),
@@ -4469,6 +4547,11 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     DB manipulation) — preserves the pre-#28712 auto-recover semantics
     for that path.
     """
+    explicit = conn.execute(
+        "SELECT explicit_blocked FROM tasks WHERE id=?", (task_id,)
+    ).fetchone()
+    if explicit and bool(explicit["explicit_blocked"]):
+        return True
     row = conn.execute(
         "SELECT kind FROM task_events "
         "WHERE task_id = ? AND kind IN ('blocked', 'unblocked') "
@@ -4544,18 +4627,31 @@ def recompute_ready(
     promoted = 0
     with write_txn(conn):
         todo_rows = conn.execute(
-            "SELECT id, status, consecutive_failures, max_retries "
+            "SELECT id, status, consecutive_failures, max_retries, explicit_blocked, "
+            "governance_operation "
             "FROM tasks WHERE status IN ('todo', 'blocked')"
         ).fetchall()
         for row in todo_rows:
             task_id = row["id"]
             cur_status = row["status"]
-            if cur_status == "blocked" and _has_sticky_block(conn, task_id):
+            if bool(row["explicit_blocked"]) or (
+                cur_status == "blocked" and _has_sticky_block(conn, task_id)
+            ):
                 # Worker / operator asked for explicit human intervention — do not
                 # silently auto-recover.  ``unblock_task`` is the only
                 # legitimate exit (it emits ``"unblocked"`` which flips
                 # this predicate back).
                 continue
+            from hermes_cli.recovery_governance import authority_status, is_side_effectful_operation
+            if is_side_effectful_operation(row["governance_operation"]):
+                ok, reason = authority_status(conn, task_id)
+                if not ok:
+                    conn.execute(
+                        "UPDATE tasks SET status='blocked', explicit_blocked=1 WHERE id=?",
+                        (task_id,),
+                    )
+                    _append_event(conn, task_id, "authority_blocked", {"reason": reason})
+                    continue
             parents = conn.execute(
                 "SELECT t.status FROM tasks t "
                 "JOIN task_links l ON l.parent_id = t.id "
@@ -4630,6 +4726,21 @@ def claim_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        from hermes_cli.recovery_governance import authority_status, reserve_authority, is_side_effectful_operation
+        candidate = conn.execute(
+            "SELECT governance_operation, explicit_blocked FROM tasks WHERE id=?",
+            (task_id,),
+        ).fetchone()
+        if candidate and (bool(candidate["explicit_blocked"]) or is_side_effectful_operation(candidate["governance_operation"])):
+            ok, reason = authority_status(conn, task_id)
+            if bool(candidate["explicit_blocked"]) or not ok:
+                if not bool(candidate["explicit_blocked"]):
+                    conn.execute(
+                        "UPDATE tasks SET status='blocked', explicit_blocked=1 WHERE id=? AND status='ready'",
+                        (task_id,),
+                    )
+                _append_event(conn, task_id, "claim_rejected", {"reason": reason or "explicit_blocked"})
+                return None
         # Structural invariant: never transition ready -> running while any
         # parent is not yet 'done'. This is the single enforcement point
         # regardless of which writer (create_task, link_tasks, unblock_task,
@@ -4690,6 +4801,17 @@ def claim_task(
         )
         if cur.rowcount != 1:
             return None
+        # Reserve before the run becomes visible to another dispatcher.  The
+        # reservation is durable in this same transaction; failure leaves the
+        # task non-running and the grant reusable only when it was untouched.
+        if candidate and is_side_effectful_operation(candidate["governance_operation"]):
+            if not reserve_authority(conn, task_id):
+                conn.execute(
+                    "UPDATE tasks SET status='blocked', claim_lock=NULL, claim_expires=NULL WHERE id=?",
+                    (task_id,),
+                )
+                _append_event(conn, task_id, "claim_rejected", {"reason": "authority_consumed"})
+                return None
         # Look up the current task row so we can populate the run with
         # its assignee / step / runtime cap.
         trow = conn.execute(
@@ -4720,6 +4842,12 @@ def claim_task(
             "UPDATE tasks SET current_run_id = ? WHERE id = ?",
             (run_id, task_id),
         )
+        if candidate and is_side_effectful_operation(candidate["governance_operation"]):
+            conn.execute(
+                "UPDATE recovery_side_effects SET run_id=? "
+                "WHERE task_id=? AND run_id IS NULL AND state=?",
+                (run_id, task_id, "SIDE_EFFECT_RESERVED"),
+            )
         _append_event(
             conn, task_id, "claimed",
             {"lock": lock, "expires": expires, "run_id": run_id},
@@ -4758,6 +4886,11 @@ def claim_review_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        from hermes_cli.recovery_governance import authority_status
+        auth_ok, auth_reason = authority_status(conn, task_id)
+        if not auth_ok:
+            _append_event(conn, task_id, "claim_rejected", {"reason": auth_reason})
+            return None
         if not _parents_satisfied(conn, task_id):
             demoted = conn.execute(
                 "UPDATE tasks SET status = 'todo' "
@@ -4839,6 +4972,13 @@ def _retry_status_for_run(
     place prevents crash/timeout/reclaim paths from silently converting a
     reviewer run into an implementation run.
     """
+    from hermes_cli.recovery_governance import can_retry_task
+    if not can_retry_task(conn, task_id):
+        # A reserved/started/completed/revoked grant is intentionally burned.
+        # Returning blocked here prevents reclaim, timeout, stale-worker, and
+        # ancestor-reopen paths from laundering a partial side effect into a
+        # reusable ready task.
+        return "blocked"
     if run_id is None:
         row = conn.execute(
             "SELECT current_run_id FROM tasks WHERE id = ?",
@@ -6293,7 +6433,7 @@ def block_task(
         source_status = (
             _retry_status_for_run(conn, task_id)
             if cur_row["status"] == "running"
-            else "ready"
+            else ("todo" if cur_row["status"] == "todo" else "ready")
         )
         prev_kind = cur_row["block_kind"] if "block_kind" in cur_row.keys() else None
         prev_recurrences = (
@@ -6315,9 +6455,10 @@ def block_task(
                        claim_lock    = NULL,
                        claim_expires = NULL,
                        worker_pid    = NULL,
-                       block_kind    = ?
+                       block_kind    = ?,
+                       explicit_blocked = 0
                  WHERE id = ?
-                   AND status IN ('running', 'ready')
+                   AND status IN ('running', 'ready', 'todo')
                 """ + ("" if expected_run_id is None else " AND current_run_id = ?"),
                 (kind, task_id) if expected_run_id is None
                 else (kind, task_id, int(expected_run_id)),
@@ -6373,7 +6514,8 @@ def block_task(
                        claim_expires = NULL,
                        worker_pid    = NULL,
                        block_kind    = ?,
-                       block_recurrences = ?
+                       block_recurrences = ?,
+                       explicit_blocked = 1
                  WHERE id = ?
                    AND status IN ('running', 'ready')
                 """ + ("" if expected_run_id is None else " AND current_run_id = ?"),
@@ -6412,7 +6554,8 @@ def block_task(
                            claim_expires = NULL,
                            worker_pid    = NULL,
                            block_kind    = ?,
-                           block_recurrences = ?
+                           block_recurrences = ?,
+                           explicit_blocked = 1
                      WHERE id = ?
                        AND status IN ('running', 'ready')
                     """,
@@ -6800,6 +6943,16 @@ def promote_task(
             f"'todo' or 'blocked'"
         )
 
+    from hermes_cli.recovery_governance import authority_status
+    sticky = conn.execute(
+        "SELECT explicit_blocked FROM tasks WHERE id=?", (task_id,)
+    ).fetchone()
+    if sticky and bool(sticky["explicit_blocked"]):
+        return False, "explicit_blocked"
+    ok, auth_reason = authority_status(conn, task_id)
+    if not ok:
+        return False, auth_reason
+
     if not force:
         parents = conn.execute(
             "SELECT t.id, t.status FROM tasks t "
@@ -6822,7 +6975,7 @@ def promote_task(
 
     with write_txn(conn):
         upd = conn.execute(
-            "UPDATE tasks SET status = 'ready' "
+            "UPDATE tasks SET status = 'ready', explicit_blocked = 0 "
             "WHERE id = ? AND status IN ('todo', 'blocked')",
             (task_id,),
         )
@@ -6931,7 +7084,8 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         # start for the dispatcher's retry budget.
         cur = conn.execute(
             "UPDATE tasks SET status = ?, current_run_id = NULL, "
-            "consecutive_failures = 0, last_failure_error = NULL "
+            "consecutive_failures = 0, last_failure_error = NULL, "
+            "explicit_blocked = 0 "
             "WHERE id = ? AND status IN ('blocked', 'scheduled')",
             (new_status, task_id),
         )
