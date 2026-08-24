@@ -47,6 +47,13 @@ def _conn(tmp_path):
 
 
 def _gate(conn, task_id, *, from_sha="a" * 40, to_sha="b" * 40, expires_at=None):
+    # Older tests intentionally create the task first; make the candidate
+    # identity explicit before materializing the gate so they exercise the
+    # current contract rather than relying on an implicit binding.
+    conn.execute(
+        "UPDATE tasks SET candidate_from_sha=?, candidate_to_sha=? WHERE id=?",
+        (from_sha, to_sha, task_id),
+    )
     return materialize_human_gate(
         conn,
         gate_id=f"gate-{task_id}",
@@ -153,9 +160,18 @@ def test_real_terminal_preflight_uses_durable_policy_for_git_aliases(tmp_path):
     subprocess.run(["git", "-C", str(repo), "add", "file"], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-qm", "baseline"], check=True)
     from_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-    to_sha = "b" * 40
+    (repo / "file").write_text("candidate\n")
+    subprocess.run(["git", "-C", str(repo), "commit", "-qam", "candidate"], check=True)
+    to_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    # Keep the fixture at the declared source while retaining the candidate
+    # commit as an object for the preflight to validate.
+    subprocess.run(["git", "-C", str(repo), "reset", "--hard", from_sha], check=True,
+                   stdout=subprocess.DEVNULL)
     conn, _ = _conn(tmp_path)
-    task_id = kb.create_task(conn, title="restore", operation="recovery", initial_status="blocked")
+    task_id = kb.create_task(
+        conn, title="restore", operation="recovery", initial_status="blocked",
+        candidate_from_sha=from_sha, candidate_to_sha=to_sha,
+    )
     _gate(conn, task_id, from_sha=from_sha, to_sha=to_sha)
     nonce = conn.execute("SELECT nonce FROM recovery_authorizations").fetchone()[0]
     install_mutation_policy(conn, MutationPolicy(
