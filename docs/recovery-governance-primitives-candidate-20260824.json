@@ -4,7 +4,7 @@
   "board": "hermes-chatgpt-mcp",
   "tenant": "upstream-update-20260823",
   "status": "candidate-implemented-not-independently-reviewed",
-  "implementation_commits": ["683897ccd9"],
+  "implementation_commits": ["683897ccd9", "22fccd2ca4", "baf656d17b"],
   "branch": "recovery/governance-primitives-20260824",
   "worktree": "/home/ubuntu/hermes-agent/.worktrees/recovery-governance-primitives-20260824",
   "merge_base": "165d1849e25c7653a4c1879ca8410475eb8a7d52",
