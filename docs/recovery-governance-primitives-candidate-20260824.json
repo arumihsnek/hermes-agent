@@ -1,0 +1,70 @@
+{
+  "candidate_task": "t_d2144e71",
+  "review_task": "t_5b29f267",
+  "board": "hermes-chatgpt-mcp",
+  "tenant": "upstream-update-20260823",
+  "status": "candidate-implemented-not-independently-reviewed",
+  "implementation_commits": ["683897ccd9"],
+  "branch": "recovery/governance-primitives-20260824",
+  "worktree": "/home/ubuntu/hermes-agent/.worktrees/recovery-governance-primitives-20260824",
+  "merge_base": "165d1849e25c7653a4c1879ca8410475eb8a7d52",
+  "live_main_mutated": false,
+  "service_restart_performed": false,
+  "deploy_performed": false,
+  "canonical_board_fixture_mutation": false,
+  "primitives": {
+    "typed_human_gate": "recovery_authorizations with explicit YES, candidate binding, nonce, expiry, revocation, version, provenance",
+    "authority_edge": "risk-classified tasks are explicit-blocked until a canonical gate is materialized; recompute, promote, claim, retry and reclaim fail closed",
+    "executor_allowlist": "MutationPolicy plus semantic Git operation classification and execute_guarded_mutation",
+    "first_side_effect_consumption": "AUTHORIZED -> SIDE_EFFECT_RESERVED -> SIDE_EFFECT_STARTED -> COMPLETED",
+    "sticky_block": "explicit_blocked durable task bit, distinct from dependency block_kind",
+    "snapshot_pin": "filesystem pin ledger under .pins; malformed pin state stops generic prune",
+    "metadata_validation": "new authoritative head_after/candidate SHA writes require full 40-hex identity; legacy reads can be flagged"
+  },
+  "schema_changes": [
+    "tasks.governance_operation",
+    "tasks.candidate_from_sha",
+    "tasks.candidate_to_sha",
+    "tasks.authority_gate_id",
+    "tasks.explicit_blocked",
+    "recovery_authorizations",
+    "recovery_side_effects",
+    "recovery_mutation_policies"
+  ],
+  "adversarial_matrix": {
+    "A": "governed recovery without gate cannot be ready/claimed",
+    "B": "candidate SHA mismatch blocked",
+    "C": "revoked authority blocked",
+    "D": "expired authority blocked",
+    "E": "two-worker reservation race has one winner",
+    "F": "started failure burns grant and retry cannot reuse",
+    "G": "machine allowlist overrides textual/prompt intent",
+    "H": "read-tree/update-ref semantic bypasses blocked",
+    "I": "parentless explicit block never promotes",
+    "J": "explicit block remains blocked with satisfied dependencies",
+    "K": "dependency block recovers after parent completion",
+    "L": "KEEP=1 retains pinned rollback generation",
+    "M": "explicit pin retirement permits later prune",
+    "N": "malformed authoritative SHA rejected",
+    "O": "historical malformed SHA readable and flagged",
+    "P": "ordinary root task unaffected",
+    "Q": "t_64d182d4-style historical row remains unauthorized",
+    "R": "comment-only YES cannot materialize authority",
+    "S": "consumed grant cannot retry",
+    "T": "revoked unused grant cannot reserve"
+  },
+  "tests": [
+    "tests/hermes_cli/test_recovery_governance_primitives.py",
+    "tests/hermes_cli/test_kanban_db.py",
+    "tests/hermes_cli/test_kanban_block_kinds.py",
+    "tests/hermes_cli/test_kanban_blocked_sticky.py",
+    "tests/hermes_cli/test_kanban_promote.py",
+    "tests/hermes_cli/test_kanban_cli.py"
+  ],
+  "known_residuals": [
+    "Independent review t_5b29f267 is not executed by this candidate engineer.",
+    "No live migration, gate normalization, deploy, restart, acceptance, or downstream reparent is authorized by this candidate.",
+    "Runtime callers must install a task-bound MutationPolicy before using a governed Git mutation; missing policy is fail closed."
+  ],
+  "rollback": "Revert the candidate commit(s) in the isolated branch only; do not apply them to live main without an independent review and fresh candidate-bound Human Gate."
+}
