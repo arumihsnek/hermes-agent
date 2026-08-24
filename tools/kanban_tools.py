@@ -1411,6 +1411,10 @@ def _handle_create(args: dict, **kw) -> str:
     goal_max_turns = args.get("goal_max_turns")
     model_override = args.get("model")
     provider_override = args.get("provider")
+    operation = args.get("operation")
+    candidate_from_sha = args.get("from_sha") or args.get("candidate_from_sha")
+    candidate_to_sha = args.get("to_sha") or args.get("candidate_to_sha")
+    authority_gate_id = args.get("authority_gate") or args.get("authority_gate_id")
     if provider_override and not model_override:
         return tool_error("'provider' requires 'model' to be set as well")
     if isinstance(parents, str):
@@ -1461,6 +1465,10 @@ def _handle_create(args: dict, **kw) -> str:
                 initial_status=str(initial_status),
                 created_by=os.environ.get("HERMES_PROFILE") or "worker",
                 session_id=session_id,
+                operation=operation,
+                candidate_from_sha=candidate_from_sha,
+                candidate_to_sha=candidate_to_sha,
+                authority_gate_id=authority_gate_id,
             )
             new_task = kb.get_task(conn, new_tid)
             subscribed = _maybe_auto_subscribe(conn, new_tid)
