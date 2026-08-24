@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 import threading
 import time
 
@@ -19,7 +20,6 @@ from hermes_cli.recovery_governance import (
     SIDE_EFFECT_RESERVED,
     SIDE_EFFECT_STARTED,
     COMPLETED,
-    MutationDenied,
     SnapshotPinError,
     authority_status,
     complete_side_effect,
@@ -30,6 +30,10 @@ from hermes_cli.recovery_governance import (
     pinned_snapshot_ids,
     retire_snapshot_pin,
     reserve_authority,
+    MutationPolicy,
+    classify_git_mutation,
+    install_mutation_policy,
+    prepare_terminal_mutation,
     validate_declared_sha,
     validate_run_metadata,
 )
@@ -137,6 +141,42 @@ def test_claim_boundary_reserves_governed_task_and_binds_run(tmp_path):
     assert auth[0] == SIDE_EFFECT_RESERVED
     assert effect["run_id"] == claimed.current_run_id
     assert effect["state"] == SIDE_EFFECT_RESERVED
+
+
+def test_real_terminal_preflight_uses_durable_policy_for_git_aliases(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "test"], check=True)
+    (repo / "file").write_text("baseline\n")
+    subprocess.run(["git", "-C", str(repo), "add", "file"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "baseline"], check=True)
+    from_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    to_sha = "b" * 40
+    conn, _ = _conn(tmp_path)
+    task_id = kb.create_task(conn, title="restore", operation="recovery", initial_status="blocked")
+    _gate(conn, task_id, from_sha=from_sha, to_sha=to_sha)
+    nonce = conn.execute("SELECT nonce FROM recovery_authorizations").fetchone()[0]
+    install_mutation_policy(conn, MutationPolicy(
+        repo=str(repo), from_sha=from_sha, to_sha=to_sha,
+        allowed_operations=("reset",), forbidden_operations=("read_tree", "update_ref"),
+        max_side_effects=1, gate_id=f"gate-{task_id}", gate_nonce=nonce, task_id=task_id,
+    ))
+    assert kb.unblock_task(conn, task_id) is True
+    claimed = kb.claim_task(conn, task_id, claimer="operator")
+    assert claimed is not None
+    assert classify_git_mutation("git read-tree -u " + to_sha) == "read_tree"
+    with pytest.raises(PermissionError):
+        prepare_terminal_mutation(
+            conn, task_id=task_id, run_id=claimed.current_run_id,
+            command="git read-tree -u " + to_sha, cwd=str(repo),
+        )
+    assert prepare_terminal_mutation(
+        conn, task_id=task_id, run_id=claimed.current_run_id,
+        command="git reset --hard " + to_sha, cwd=str(repo),
+    ) == "reset"
+    assert conn.execute("SELECT consumption_state FROM recovery_authorizations").fetchone()[0] == SIDE_EFFECT_STARTED
 
 
 def test_structured_policy_blocks_equivalent_git_bypasses():

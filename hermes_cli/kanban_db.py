@@ -4451,6 +4451,11 @@ def _end_run(
     conn.execute(
         "UPDATE tasks SET current_run_id = NULL WHERE id = ?", (task_id,),
     )
+    # Completion is evidence only; authorization was already consumed at
+    # reservation/side-effect start.  This closes the provenance row without
+    # making kanban_complete the sole safety boundary.
+    from hermes_cli.recovery_governance import complete_side_effect
+    complete_side_effect(conn, task_id, run_id=run_id, outcome=outcome)
     return run_id
 
 
