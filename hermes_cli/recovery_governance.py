@@ -282,6 +282,24 @@ def materialize_human_gate(
     return gate_id
 
 
+def revoke_authorization(conn: sqlite3.Connection, gate_id: str, *, reason: str) -> bool:
+    """Durably revoke a grant; revocation is never undone by retry/reclaim."""
+    if not reason or not str(reason).strip():
+        raise ValueError("revocation reason is required")
+    from hermes_cli.kanban_db import write_txn
+    def work() -> bool:
+        cur = conn.execute(
+            "UPDATE recovery_authorizations SET revoked_at=?, revocation_reason=? "
+            "WHERE gate_id=? AND revoked_at IS NULL",
+            (int(time.time()), str(reason).strip(), gate_id),
+        )
+        return cur.rowcount == 1
+    if getattr(conn, "in_transaction", False):
+        return work()
+    with write_txn(conn):
+        return work()
+
+
 def _task_row(conn: sqlite3.Connection, task_id: str):
     return conn.execute(
         "SELECT id, governance_operation, candidate_from_sha, candidate_to_sha, authority_gate_id "
@@ -442,6 +460,69 @@ def enforce_mutation(
         raise MutationDenied(f"mutation_not_allowlisted:{op}")
     if side_effect_count < 1 or side_effect_count > policy.max_side_effects:
         raise MutationDenied("side_effect_budget_exceeded")
+
+
+def classify_git_mutation(command: str) -> Optional[str]:
+    """Classify Git writes semantically so aliases cannot evade a regex denylist."""
+    text = str(command or "").lower()
+    if not re.search(r"(?:^|[;&|\n(])\s*(?:sudo\s+)?git\s+", text):
+        return None
+    if re.search(r"\bgit\s+read-tree\b", text):
+        return "read_tree"
+    if re.search(r"\bgit\s+update-ref\b", text):
+        return "update_ref"
+    if re.search(r"\bgit\s+reset\b", text):
+        return "reset"
+    if re.search(r"\bgit\s+(checkout|switch)\b", text):
+        return "checkout_move"
+    if re.search(r"\bgit\s+rebase\b", text):
+        return "rebase"
+    if re.search(r"\bgit\s+(pull|fetch)\b", text):
+        return "pull" if "git pull" in text else "fetch_merge"
+    if re.search(r"\bgit\s+merge\b", text):
+        return "merge"
+    if re.search(r"\bgit\s+stash\b", text):
+        return "stash_lifecycle"
+    if re.search(r"\bgit\s+(restore|worktree)\b", text):
+        return "restore" if "git restore" in text else "rewrite_worktree"
+    return "git_mutation"
+
+
+def prepare_terminal_mutation(
+    conn: sqlite3.Connection, *, task_id: str, run_id: int, command: str, cwd: str,
+) -> Optional[str]:
+    """Real terminal preflight for governed worker Git commands.
+
+    Ordinary tasks and read-only commands are unchanged.  A governed task
+    must have a durable policy, exact repository/candidate binding, and a
+    reserved gate before the terminal can cross into Git mutation.
+    """
+    operation = classify_git_mutation(command)
+    if operation is None:
+        return None
+    row = _task_row(conn, task_id)
+    if row is None or not is_side_effectful_operation(row["governance_operation"]):
+        return None
+    policy = load_mutation_policy(conn, task_id)
+    repo = str(Path(cwd).resolve())
+    if repo != str(Path(policy.repo).resolve()):
+        raise MutationDenied("mutation_repo_mismatch")
+    try:
+        import subprocess
+        current = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+    except Exception as exc:
+        raise MutationDenied("mutation_repo_identity_unavailable") from exc
+    declared = re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", command.lower())
+    target = declared[-1] if declared else ""
+    if not target:
+        raise MutationDenied("mutation_target_sha_missing")
+    enforce_mutation(policy, operation=operation, repo=repo, from_sha=current, to_sha=target)
+    if not mark_side_effect_started(conn, task_id, run_id=run_id, operation=operation):
+        raise MutationDenied("authority_not_reserved")
+    return operation
 
 
 def execute_guarded_mutation(
