@@ -3122,8 +3122,10 @@ def terminal_tool(
         # Prompt approval/--force is not a substitute for the task-bound gate,
         # candidate SHA binding, or semantic operation allowlist.  Safe
         # read-only Git commands return no mutation classification and do not
-        # open the board database; every classified mutation is fail-closed
-        # when its task/run/policy context is absent, including non-local envs.
+        # open the board database; ordinary tasks (no side-effectful
+        # governance operation) pass through unchanged.  Every classified
+        # mutation on a governed task stays fail-closed when its task/run/
+        # policy context is absent, including non-local envs.
         from hermes_cli.recovery_governance import classify_git_mutation
         if classify_git_mutation(command) is not None:
             governed_task_id = str(

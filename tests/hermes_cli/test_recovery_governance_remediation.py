@@ -12,6 +12,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli.recovery_governance import (
     MutationDenied,
     authority_status,
+    is_side_effectful_operation,
     materialize_human_gate,
     pinned_snapshot_ids,
     pin_snapshot,
@@ -354,3 +355,176 @@ def test_manifest_verifier_is_exact_head_bound(tmp_path):
     manifest["candidate_head"] = baseline
     with pytest.raises(ValueError, match="candidate_head"):
         module.verify_manifest(manifest, repo)
+
+
+# ---------------------------------------------------------------------------
+# REVIEW-3 blockers B1/B2 (run1087) — compatibility + bypass coverage.
+# ---------------------------------------------------------------------------
+
+
+def test_ordinary_task_git_write_passes_without_governed_gate(tmp_path):
+    """B1: an ordinary task must keep its normal Git write workflow.
+
+    The terminal governed-mutation gate exists only for tasks carrying a
+    side-effectful governance operation; it must not deny routine writes.
+    """
+    from hermes_cli.recovery_governance import classify_git_mutation, prepare_terminal_mutation
+
+    conn = _conn(tmp_path)
+    ordinary = kb.create_task(conn, title="normal coding", assignee="coder")
+    assert not is_side_effectful_operation(kb.get_task(conn, ordinary).governance_operation)
+    # Classification still fires; the gate just does not apply to this task.
+    assert classify_git_mutation("git add -A && git commit -m work") == "git_mutation"
+    for command in (
+        "git add -A",
+        "git commit -m work",
+        'FOO=1 git commit -m work',
+        "sh -c \"git commit -m work\"",
+    ):
+        assert prepare_terminal_mutation(
+            conn,
+            task_id=ordinary,
+            run_id=42,
+            command=command,
+            cwd=str(tmp_path),
+            env_type="local",
+        ) is None
+
+
+def test_ordinary_task_real_git_commit_succeeds_end_to_end(tmp_path):
+    """B1 end-to-end: a real ``git commit`` runs under an ordinary task."""
+    import os
+
+    from hermes_cli.recovery_governance import prepare_terminal_mutation
+
+    repo, first, _second = _git_repo(tmp_path)
+    conn = _conn(tmp_path)
+    ordinary = kb.create_task(conn, title="normal coding", assignee="coder")
+    (repo / "file").write_text("three\n", encoding="utf-8")
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid")
+    subprocess.run(["git", "-C", str(repo), "add", "file"], check=True)
+    assert prepare_terminal_mutation(
+        conn,
+        task_id=ordinary,
+        run_id=7,
+        command="git commit -m three",
+        cwd=str(repo),
+        env_type="local",
+    ) is None
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-qm", "three"],
+        check=True,
+        env=env,
+    )
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    assert head != first
+
+
+def test_missing_context_stays_fail_closed_for_classified_mutations(tmp_path):
+    """B1 guard: removing the ordinary-task denial must not weaken the gate.
+
+    Governed tasks and missing/non-local context keep their fail-closed
+    denials even though ordinary tasks now pass through.
+    """
+    from hermes_cli.recovery_governance import prepare_terminal_mutation
+
+    conn = _conn(tmp_path)
+    with pytest.raises(MutationDenied, match="context"):
+        prepare_terminal_mutation(
+            conn, task_id=None, run_id=None,
+            command='env git reset --hard ' + TARGET,
+            cwd=str(tmp_path), env_type="local",
+        )
+    with pytest.raises(MutationDenied, match="missing"):
+        prepare_terminal_mutation(
+            conn, task_id="t_unknown", run_id=1,
+            command="git commit -m work",
+            cwd=str(tmp_path), env_type="local",
+        )
+    with pytest.raises(MutationDenied, match="non_local"):
+        prepare_terminal_mutation(
+            conn, task_id=None, run_id=None,
+            command="git commit -m work",
+            cwd=str(tmp_path), env_type="docker",
+        )
+
+
+def test_classifier_covers_env_prefix_wrapper_and_compound_forms():
+    """B2: lexical evasions of classify_git_mutation are classified.
+
+    Env-assignment prefixes, wrapper programs, shell ``-c`` indirection and
+    compound commands must reach classification instead of returning None;
+    unrecognized shapes fail closed as ``git_mutation``.
+    """
+    from hermes_cli.recovery_governance import classify_git_mutation
+
+    reset = f"git reset --hard {TARGET}"
+    bypass_forms = [
+        f"FOO=1 {reset}",
+        f"GIT_AUTHOR_NAME=x {reset}",
+        f"env {reset}",
+        f"env -i PATH=/usr/bin {reset}",
+        f"nohup {reset}",
+        f"timeout 10 {reset}",
+        f"stdbuf -o0 {reset}",
+        f"nice -n 5 {reset}",
+        f'sh -c "{reset}"',
+        f"bash -lc '{reset}'",
+        f"/usr/bin/git reset --hard {TARGET}",
+        f"cd /repo && {reset}",
+        f"echo x | git apply patch.diff",
+        f"{reset} && git status --short",
+        "sudo git update-ref refs/heads/main " + TARGET,
+        "git read-tree -u " + TARGET,
+        "git worktree remove ../elsewhere",
+    ]
+    for form in bypass_forms:
+        classified = classify_git_mutation(form)
+        assert classified is not None, f"bypass form not classified: {form}"
+        if "status" not in form:
+            assert classified != "git_mutation" or "apply" in form or "worktree" in form, (
+                f"expected semantic class for: {form}"
+            )
+
+    # Read-only shapes stay clear even behind wrappers/assignments.
+    for form in (
+        "git status --short",
+        f"FOO=1 git log --oneline -3",
+        f"env git diff --stat",
+        f'nohup git rev-parse HEAD',
+        f'timeout 5 sh -c "git show HEAD"',
+    ):
+        assert classify_git_mutation(form) is None, form
+
+    # Fail-closed on unrecognized git-touching shapes.
+    for form in ("git gc --aggressive", "echo mentioning git in prose"):
+        assert classify_git_mutation(form) == "git_mutation", form
+
+
+def test_terminal_gate_enforces_bypass_form_on_governed_task(tmp_path):
+    """B2 end-to-end at the gate: wrapper forms cannot dodge the boundary.
+
+    An env-prefixed reset against a governed task reaches the structured
+    policy checks (and is denied here because no policy/gate was installed),
+    exactly like the plain form.
+    """
+    from hermes_cli.recovery_governance import prepare_terminal_mutation
+
+    conn = _conn(tmp_path)
+    task_id = _task(conn)
+    _gate(conn, task_id)
+    for command in (
+        f"git reset --hard {TARGET}",
+        f"FOO=1 git reset --hard {TARGET}",
+        f"env git reset --hard {TARGET}",
+        f"nohup sh -c 'git reset --hard {TARGET}'",
+    ):
+        with pytest.raises(MutationDenied):
+            prepare_terminal_mutation(
+                conn,
+                task_id=task_id,
+                run_id=1,
+                command=command,
+                cwd=str(tmp_path),
+                env_type="local",
+            )

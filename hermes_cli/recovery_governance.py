@@ -550,34 +550,102 @@ def enforce_mutation(
         raise MutationDenied("side_effect_budget_exceeded")
 
 
+_WRAPPER_COMMANDS = frozenset({"env", "nohup", "timeout", "stdbuf", "nice", "setsid"})
+_SHELL_WRAPPERS = frozenset({"sh", "bash", "dash", "ksh", "zsh"})
+_GIT_INVOCATION = re.compile(r"(?:^|[;&|\n(\s])(?:sudo\s+)?git\s+\S")
+_SAFE_GIT_READONLY = re.compile(
+    r"\bgit\s+(?:status|log|show|diff|rev-parse|branch|ls-files|cat-file|describe|remote)\b"
+)
+_GIT_MUTATION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bgit\s+read-tree\b"), "read_tree"),
+    (re.compile(r"\bgit\s+update-ref\b"), "update_ref"),
+    (re.compile(r"\bgit\s+reset\b"), "reset"),
+    (re.compile(r"\bgit\s+(?:checkout|switch)\b"), "checkout_move"),
+    (re.compile(r"\bgit\s+rebase\b"), "rebase"),
+    (re.compile(r"\bgit\s+pull\b"), "pull"),
+    (re.compile(r"\bgit\s+fetch\b"), "fetch_merge"),
+    (re.compile(r"\bgit\s+merge\b"), "merge"),
+    (re.compile(r"\bgit\s+stash\b"), "stash_lifecycle"),
+    (re.compile(r"\bgit\s+restore\b"), "restore"),
+    (re.compile(r"\bgit\s+worktree\b"), "rewrite_worktree"),
+)
+
+
+def _peel_command_prefixes(command: str) -> str:
+    """Expose the payload behind trivial wrapper prefixes.
+
+    Purely syntactic normalization consulted only by
+    :func:`classify_git_mutation`.  Removes leading ``VAR=value`` assignments
+    (quoted or bare), ``sudo``, known wrapper programs (``env``, ``nohup``,
+    ``timeout``, ``stdbuf``, ``nice``, ``setsid``) and at most one level of
+    ``sh -c``-style command-string indirection, so those shapes cannot hide a
+    Git invocation from classification.  Deeper nesting is intentionally not
+    unwrapped; such commands fall through to the fail-closed classification
+    below instead.
+    """
+    text = str(command or "").strip()
+    stripped = text
+    for _ in range(16):
+        stripped = text.strip()
+        if not stripped:
+            return ""
+        m = re.match(r"sudo\s+", stripped)
+        if m:
+            text = stripped[m.end():]
+            continue
+        m = re.match(r"[A-Za-z_][A-Za-z0-9_]*=(\"[^\"]*\"|'[^']*'|\S*)\s*", stripped)
+        if m:
+            text = stripped[m.end():]
+            continue
+        parts = stripped.split(None, 1)
+        head = parts[0]
+        base = head.rsplit("/", 1)[-1].lower()
+        rest = parts[1] if len(parts) > 1 else ""
+        if base in _WRAPPER_COMMANDS:
+            text = rest
+            continue
+        if base in _SHELL_WRAPPERS:
+            m = re.match(r"(?:-{1,2}[A-Za-z0-9]+\s+)*-[A-Za-z]*c[A-Za-z]*\s*", rest)
+            if not m:
+                # e.g. ``bash build.sh`` — no command string to unwrap.
+                return stripped
+            payload = rest[m.end():]
+            if payload[:1] in ("'", '"'):
+                end = payload.find(payload[0], 1)
+                text = payload[1:] if end == -1 else payload[1:end]
+            else:
+                text = payload
+            continue
+        if base == "git":
+            # Absolute/relative path invocation of git itself.
+            return "git " + rest
+        return stripped
+    return stripped
+
+
 def classify_git_mutation(command: str) -> Optional[str]:
-    """Classify Git writes semantically so aliases cannot evade a regex denylist."""
+    """Classify Git writes semantically so aliases cannot evade a denylist.
+
+    Threat coverage (prompt_git_bypass): classification anchors on ANY ``git``
+    invocation inside the command line, including forms hidden behind leading
+    environment assignments (``VAR=1 git ...``), wrapper programs
+    (``env``/``nohup``/``timeout``/``stdbuf``/``nice``/``setsid``, optionally
+    with ``sudo``), or one level of ``sh -c``-style indirection.  A recognized
+    read-only subcommand clears the command; a recognized mutating subcommand
+    returns its semantic class; anything else that invokes or mentions
+    ``git`` fails closed as ``git_mutation`` — prose that merely references
+    git is deliberately treated as suspect rather than allowed silently.
+    """
     text = str(command or "").lower()
-    if not re.search(r"(?:^|[;&|\n(])\s*(?:sudo\s+)?git\s+", text):
+    peeled = _peel_command_prefixes(text).lower()
+    views = (text,) if peeled == text else (text, peeled)
+    if not any(_GIT_INVOCATION.search(view) for view in views):
         return None
-    if re.search(
-        r"\bgit\s+(?:status|log|show|diff|rev-parse|branch|ls-files|cat-file|describe|remote)\b",
-        text,
-    ):
+    for pattern, operation in _GIT_MUTATION_PATTERNS:
+        if any(pattern.search(view) for view in views):
+            return operation
+    if any(_SAFE_GIT_READONLY.search(view) for view in views):
         return None
-    if re.search(r"\bgit\s+read-tree\b", text):
-        return "read_tree"
-    if re.search(r"\bgit\s+update-ref\b", text):
-        return "update_ref"
-    if re.search(r"\bgit\s+reset\b", text):
-        return "reset"
-    if re.search(r"\bgit\s+(checkout|switch)\b", text):
-        return "checkout_move"
-    if re.search(r"\bgit\s+rebase\b", text):
-        return "rebase"
-    if re.search(r"\bgit\s+(pull|fetch)\b", text):
-        return "pull" if "git pull" in text else "fetch_merge"
-    if re.search(r"\bgit\s+merge\b", text):
-        return "merge"
-    if re.search(r"\bgit\s+stash\b", text):
-        return "stash_lifecycle"
-    if re.search(r"\bgit\s+(restore|worktree)\b", text):
-        return "restore" if "git restore" in text else "rewrite_worktree"
     return "git_mutation"
 
 
@@ -587,9 +655,12 @@ def prepare_terminal_mutation(
 ) -> Optional[str]:
     """Real terminal preflight for governed worker Git commands.
 
-    Ordinary tasks and read-only commands are unchanged.  A governed task
-    must have a durable policy, exact repository/candidate binding, and a
-    reserved gate before the terminal can cross into Git mutation.
+    Read-only Git commands and ordinary tasks are unchanged: an ordinary
+    task (no side-effectful governance operation) passes through without
+    opening the gate.  A governed task must have a durable policy, exact
+    repository/candidate binding, and a reserved gate before the terminal
+    can cross into a Git mutation; missing/non-local context stays
+    fail-closed for any classified mutation.
     """
     operation = classify_git_mutation(command)
     if operation is None:
@@ -602,7 +673,11 @@ def prepare_terminal_mutation(
     if row is None:
         raise MutationDenied("governed_task_missing")
     if not is_side_effectful_operation(row["governance_operation"]):
-        raise MutationDenied("governed_operation_missing")
+        # Compatibility contract: ordinary tasks keep their normal Git write
+        # workflow.  The terminal gate exists solely for tasks that carry a
+        # side-effectful governance operation; it must not deny routine
+        # commits/adds/checkouts issued under an ordinary task.
+        return None
     policy = load_mutation_policy(conn, task_id)
     repo = str(Path(cwd).resolve())
     if repo != str(Path(policy.repo).resolve()):
