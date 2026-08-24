@@ -148,9 +148,9 @@ def test_structured_policy_blocks_equivalent_git_bypasses():
         forbidden_operations=("rewrite_worktree", "reset", "read_tree", "update_ref"),
         max_side_effects=1, gate_id="g", gate_nonce="n", task_id="t",
     )
-    with pytest.raises(MutationDenied):
+    with pytest.raises(PermissionError):
         enforce_mutation(policy, operation="read_tree", repo="/repo", from_sha="a" * 40, to_sha="b" * 40)
-    with pytest.raises(MutationDenied):
+    with pytest.raises(PermissionError):
         enforce_mutation(policy, operation="update_ref", repo="/repo", from_sha="a" * 40, to_sha="b" * 40)
     enforce_mutation(policy, operation="move_ref", repo="/repo", from_sha="a" * 40, to_sha="b" * 40)
 
