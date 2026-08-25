@@ -7880,6 +7880,118 @@ def specify_triage_task(
     return True
 
 
+# Bounded generic edit primitive (CHATGPT-MCP-MANAGE-FASTLANE t_ea121718).
+# ``specify_triage_task`` is triage-only and ``edit_completed_task_result``
+# only backfills the result of done tasks; before this function there was NO
+# canonical way to correct safe metadata (title/body/priority) of a live,
+# non-triage card. Deliberately narrow: no status transitions, no assignee
+# (use assign_task), no claim/lock fields, no idempotency/tenant/session
+# columns, no workspace paths — those have their own guarded surfaces.
+
+EDITABLE_TASK_FIELD_LIMITS: dict[str, int] = {
+    "title": 512,
+    "body": 64_000,
+}
+
+
+def edit_task_fields(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    title: Optional[str] = None,
+    body: Optional[str] = None,
+    priority: Optional[int] = None,
+    author: Optional[str] = None,
+) -> bool:
+    """Edit safe metadata (title/body/priority) of one non-triage task.
+
+    Returns True when at least one provided field changed, False when the
+    task is missing, in the ``triage`` column (use :func:`specify_triage_task`
+    there), or every provided value already matches current state (idempotent
+    replay — no event, no comment).
+
+    Guards (fail-closed inside one ``write_txn``):
+    - at least one field must be provided;
+    - blank titles are rejected; field lengths are bounded;
+    - archived tasks are immutable here;
+    - tasks with an active claim lock that are running are rejected — edit a
+      claimed worker's spec mid-flight is exactly the race this refuses.
+    ``author``, when given, records a provenance comment summarizing which
+    fields changed. An ``edited_fields`` event is appended for audit.
+    """
+    if title is None and body is None and priority is None:
+        raise ValueError("edit_task_fields requires at least one of title/body/priority")
+    if title is not None and not title.strip():
+        raise ValueError("title cannot be blank")
+    for name, value in (("title", title), ("body", body)):
+        limit = EDITABLE_TASK_FIELD_LIMITS[name]
+        if value is not None and len(value) > limit:
+            raise ValueError(f"{name} exceeds {limit} characters")
+    if priority is not None and not isinstance(priority, int):
+        raise ValueError("priority must be an integer")
+    actor = (author or _profile_author_fallback()).strip() or "controller"
+    changed_fields: list[str] = []
+    with write_txn(conn):
+        existing = conn.execute(
+            "SELECT status, claim_lock, title, body, priority FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if existing is None:
+            return False
+        if existing["status"] == "triage":
+            return False
+        if existing["status"] == "archived":
+            raise RuntimeError(f"cannot edit archived task {task_id}")
+        if (
+            existing["claim_lock"] is not None
+            and existing["status"] == "running"
+            and any(
+                value is not None and value != existing[name]
+                for name, value in (("title", title), ("body", body), ("priority", priority))
+                if name in ("title", "body")
+            )
+        ):
+            raise RuntimeError(
+                f"cannot edit {task_id}: currently running (claimed). "
+                "Reclaim or wait for the run to finish first."
+            )
+        sets: list[str] = []
+        params: list[Any] = []
+        if title is not None and title.strip() != (existing["title"] or ""):
+            sets.append("title = ?")
+            params.append(title.strip())
+            changed_fields.append("title")
+        if body is not None and body != (existing["body"] or ""):
+            sets.append("body = ?")
+            params.append(body)
+            changed_fields.append("body")
+        if priority is not None and int(priority) != int(existing["priority"] or 0):
+            sets.append("priority = ?")
+            params.append(int(priority))
+            changed_fields.append("priority")
+        if not sets:
+            # Idempotent replay: nothing would change, persist nothing.
+            return False
+        conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", (*params, task_id))
+        conn.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+            (
+                task_id,
+                actor,
+                "Edited — updated " + ", ".join(changed_fields) + ".",
+                int(time.time()),
+            ),
+        )
+        _append_event(
+            conn,
+            task_id,
+            "edited_fields",
+            {"changed_fields": changed_fields, "by": actor},
+        )
+    notify_task_updated(conn, task_id, tuple(changed_fields))
+    return True
+
+
 def decompose_triage_task(
     conn: sqlite3.Connection,
     task_id: str,
