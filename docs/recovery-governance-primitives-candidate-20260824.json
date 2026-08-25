@@ -1,16 +1,21 @@
 {
   "manifest_format": "recovery-governance-candidate-descriptor-v2",
   "status": "candidate-implemented-not-independently-reviewed",
-  "authoritative_manifest": "/home/ubuntu/evidence/recovery-20260824/recovery-governance-remediation-2-final-manifest.json",
+  "authoritative_manifest": "/home/ubuntu/evidence/recovery-20260825/governance-port-ab0d-final-manifest.json",
   "authoritative_manifest_policy": "external artifact generated after the final candidate commit; this descriptor is not the identity source",
   "verifier": "scripts/verify_recovery_governance_manifest.py",
-  "candidate_task": "t_5eb2daf2",
-  "prior_review_task": "t_2b279f08",
+  "candidate_task": "t_e0afe121",
+  "prior_review_task": "t_5a9e0c0c",
   "board": "hermes-chatgpt-mcp",
   "tenant": "upstream-update-20260823",
-  "baseline": "165d1849e25c7653a4c1879ca8410475eb8a7d52",
-  "branch": "recovery/governance-primitives-remediation-2-20260824",
-  "worktree": "/home/ubuntu/hermes-agent/.worktrees/recovery-governance-primitives-remediation-2-20260824",
-  "live_main_policy": "read-only verification only; no claim that unrelated external live movement is part of this candidate",
+  "baseline": "ab0d9841450b0ead5e3d3116fbd1f1e1dfb7c462",
+  "branch": "recovery/governance-port-ab0d-20260825",
+  "worktree": "/tmp/t_e0afe121-clone",
+  "port_provenance": {
+    "ported_from_candidate": "b0ba7445386bb02b7938f450e41277fe952f9331",
+    "source_candidate_base": "165d1849e25c7653a4c1879ca8410475eb8a7d52",
+    "strategy": "cherry-pick -x of all ten reviewed commits onto ab0d9841450b0ead5e3d3116fbd1f1e1dfb7c462; zero conflicts; seven patches byte-identical, three identical at changed-line level with hunk-offset drift only (upstream terminal_tool.py context shift); all non-terminal_tool files byte-identical at tree level"
+  },
+  "live_main_policy": "read-only verification only; no claim that unrelated external live movement is part of this candidate; live main untouched by this port",
   "integration_policy": "independent re-review, candidate-bound Human Gate, then separately authorized integration"
 }
