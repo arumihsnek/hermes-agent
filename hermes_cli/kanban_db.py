@@ -134,6 +134,56 @@ VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
 BLOCK_RECURRENCE_LIMIT = 2
 VALID_WORKSPACE_KINDS = {"scratch", "worktree", "dir"}
 
+# --- task_links soft-retire contract helpers (DISPATCH-EDGE-STATE-AWARENESS P0) ---
+# Retired/rebound edges carry NO gating power. Legacy boards that predate the
+# edge_state columns are treated as all-active so old DBs stay promotable
+# without a forced migration.
+
+def _task_links_has_edge_state(conn: sqlite3.Connection) -> bool:
+    """Return True iff task_links has the soft-retire edge_state column."""
+    try:
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(task_links)")}
+    except Exception:
+        return False
+    return "edge_state" in cols
+
+def _migrate_task_links_edge_contract(conn: sqlite3.Connection) -> None:
+    """Idempotent additive migration for the soft-retire edge contract.
+
+    Must be safe to call against legacy / in-memory fixtures that may not
+    even have a task_links table yet (issue #21708-style :memory: harnesses
+    in tests/hermes_cli/test_kanban_db.py). In that case there is nothing
+    to migrate.
+    """
+    try:
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(task_links)")}
+    except Exception:
+        return
+    if not cols:
+        # No task_links table in this connection (e.g. legacy :memory: harness
+        # that only created a subset of tables). Nothing to migrate.
+        return
+    if "edge_state" not in cols:
+        _add_column_if_missing(conn, "task_links", "edge_state", "edge_state TEXT NOT NULL DEFAULT 'active'")
+        cols.add("edge_state")
+    if "replaced_by_parent_id" not in cols:
+        _add_column_if_missing(conn, "task_links", "replaced_by_parent_id", "replaced_by_parent_id TEXT")
+    if "recovery_relation_id" not in cols:
+        _add_column_if_missing(conn, "task_links", "recovery_relation_id", "recovery_relation_id INTEGER")
+    if "retired_at" not in cols:
+        _add_column_if_missing(conn, "task_links", "retired_at", "retired_at INTEGER")
+    if "retired_by" not in cols:
+        _add_column_if_missing(conn, "task_links", "retired_by", "retired_by TEXT")
+    try:
+        conn.execute("UPDATE task_links SET edge_state = 'active' WHERE edge_state IS NULL")
+    except Exception:
+        pass
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_links_child_state ON task_links(child_id, edge_state)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_links_parent_state ON task_links(parent_id, edge_state)")
+    except Exception:
+        pass
+
 
 def normalize_reasoning_effort(effort: Optional[str]) -> Optional[str]:
     """Normalize a per-task reasoning effort into a storable level.
@@ -1428,6 +1478,16 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS task_links (
     parent_id  TEXT NOT NULL,
     child_id   TEXT NOT NULL,
+    -- Soft-retire contract (PROJECTION_RUNTIME_P0 / DISPATCH-EDGE-STATE-AWARENESS):
+    -- active edges gate dispatch/promotion/claim; retired/rebound carry NO gating
+    -- power. Replacements are recorded via replaced_by_parent_id / recovery_relation_id
+    -- provenance; retired_at/retired_by audit the retirement. Legacy boards without
+    -- these columns are treated as all-active (see _task_links_has_edge_state).
+    edge_state TEXT NOT NULL DEFAULT 'active',
+    replaced_by_parent_id TEXT,
+    recovery_relation_id INTEGER,
+    retired_at INTEGER,
+    retired_by TEXT,
     PRIMARY KEY (parent_id, child_id)
 );
 
@@ -1518,6 +1578,8 @@ CREATE INDEX IF NOT EXISTS idx_tasks_assignee_status ON tasks(assignee, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_status          ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_links_child           ON task_links(child_id);
 CREATE INDEX IF NOT EXISTS idx_links_parent          ON task_links(parent_id);
+CREATE INDEX IF NOT EXISTS idx_links_child_state     ON task_links(child_id, edge_state);
+CREATE INDEX IF NOT EXISTS idx_links_parent_state    ON task_links(parent_id, edge_state);
 CREATE INDEX IF NOT EXISTS idx_comments_task         ON task_comments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_task           ON task_events(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, started_at);
@@ -2678,6 +2740,9 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             "block_recurrences",
             "block_recurrences INTEGER NOT NULL DEFAULT 0",
         )
+
+    # task_links soft-retire contract (DISPATCH-EDGE-STATE-AWARENESS P0).
+    _migrate_task_links_edge_contract(conn)
 
     # Indexes over additive ``tasks`` columns must be created after the
     # columns exist. Keeping them in SCHEMA_SQL breaks legacy boards: SQLite
@@ -3902,18 +3967,30 @@ def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
 
 
 def parent_ids(conn: sqlite3.Connection, task_id: str) -> list[str]:
-    rows = conn.execute(
-        "SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id",
-        (task_id,),
-    ).fetchall()
+    if _task_links_has_edge_state(conn):
+        rows = conn.execute(
+            "SELECT parent_id FROM task_links WHERE child_id = ? AND edge_state = 'active' ORDER BY parent_id",
+            (task_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id",
+            (task_id,),
+        ).fetchall()
     return [r["parent_id"] for r in rows]
 
 
 def child_ids(conn: sqlite3.Connection, task_id: str) -> list[str]:
-    rows = conn.execute(
-        "SELECT child_id FROM task_links WHERE parent_id = ? ORDER BY child_id",
-        (task_id,),
-    ).fetchall()
+    if _task_links_has_edge_state(conn):
+        rows = conn.execute(
+            "SELECT child_id FROM task_links WHERE parent_id = ? AND edge_state = 'active' ORDER BY child_id",
+            (task_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT child_id FROM task_links WHERE parent_id = ? ORDER BY child_id",
+            (task_id,),
+        ).fetchall()
     return [r["child_id"] for r in rows]
 
 
@@ -3930,10 +4007,13 @@ def task_graph_contexts(
         return contexts
 
     placeholders = ",".join("?" for _ in ordered_ids)
+    has_state = _task_links_has_edge_state(conn)
+    active_filter_p = " AND l.edge_state = 'active'" if has_state else ""
+    active_filter_c = " AND l.edge_state = 'active'" if has_state else ""
     for row in conn.execute(
         "SELECT l.child_id AS owner_id, t.id, t.title, t.status "
         "FROM task_links l JOIN tasks t ON t.id = l.parent_id "
-        f"WHERE l.child_id IN ({placeholders}) ORDER BY l.child_id, t.id",
+        f"WHERE l.child_id IN ({placeholders}){active_filter_p} ORDER BY l.child_id, t.id",
         tuple(ordered_ids),
     ).fetchall():
         contexts[row["owner_id"]]["parents"].append({
@@ -3944,7 +4024,7 @@ def task_graph_contexts(
     for row in conn.execute(
         "SELECT l.parent_id AS owner_id, t.id, t.title, t.status "
         "FROM task_links l JOIN tasks t ON t.id = l.child_id "
-        f"WHERE l.parent_id IN ({placeholders}) ORDER BY l.parent_id, t.id",
+        f"WHERE l.parent_id IN ({placeholders}){active_filter_c} ORDER BY l.parent_id, t.id",
         tuple(ordered_ids),
     ).fetchall():
         contexts[row["owner_id"]]["children"].append({
@@ -4559,7 +4639,7 @@ def recompute_ready(
             parents = conn.execute(
                 "SELECT t.status FROM tasks t "
                 "JOIN task_links l ON l.parent_id = t.id "
-                "WHERE l.child_id = ?",
+                "WHERE l.child_id = ?" + (" AND l.edge_state = 'active'" if _task_links_has_edge_state(conn) else ""),
                 (task_id,),
             ).fetchall()
             if all(p["status"] in ("done", "archived") for p in parents):
@@ -4605,13 +4685,20 @@ def recompute_ready(
 
 def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
     """Return whether every direct parent is terminal for dependency gating."""
-    return conn.execute(
+    q = (
         "SELECT 1 FROM task_links l "
         "JOIN tasks p ON p.id = l.parent_id "
         "WHERE l.child_id = ? "
-        "AND p.status NOT IN ('done', 'archived') LIMIT 1",
-        (task_id,),
-    ).fetchone() is None
+        "AND p.status NOT IN ('done', 'archived') LIMIT 1"
+    )
+    if _task_links_has_edge_state(conn):
+        q = (
+            "SELECT 1 FROM task_links l "
+            "JOIN tasks p ON p.id = l.parent_id "
+            "WHERE l.child_id = ? AND l.edge_state = 'active' "
+            "AND p.status NOT IN ('done', 'archived') LIMIT 1"
+        )
+    return conn.execute(q, (task_id,)).fetchone() is None
 
 
 def claim_task(
@@ -4641,7 +4728,8 @@ def claim_task(
         undone = conn.execute(
             "SELECT 1 FROM task_links l "
             "JOIN tasks p ON p.id = l.parent_id "
-            "WHERE l.child_id = ? AND p.status NOT IN ('done', 'archived') LIMIT 1",
+            + ("WHERE l.child_id = ? AND l.edge_state = 'active' " if _task_links_has_edge_state(conn) else "WHERE l.child_id = ? ")
+            + "AND p.status NOT IN ('done', 'archived') LIMIT 1",
             (task_id,),
         ).fetchone()
         if undone:
@@ -6801,12 +6889,20 @@ def promote_task(
         )
 
     if not force:
-        parents = conn.execute(
-            "SELECT t.id, t.status FROM tasks t "
-            "JOIN task_links l ON l.parent_id = t.id "
-            "WHERE l.child_id = ?",
-            (task_id,),
-        ).fetchall()
+        if _task_links_has_edge_state(conn):
+            parents = conn.execute(
+                "SELECT t.id, t.status FROM tasks t "
+                "JOIN task_links l ON l.parent_id = t.id "
+                "WHERE l.child_id = ? AND l.edge_state = 'active'",
+                (task_id,),
+            ).fetchall()
+        else:
+            parents = conn.execute(
+                "SELECT t.id, t.status FROM tasks t "
+                "JOIN task_links l ON l.parent_id = t.id "
+                "WHERE l.child_id = ?",
+                (task_id,),
+            ).fetchall()
         unsatisfied = [
             p["id"] for p in parents
             if p["status"] not in ("done", "archived")
@@ -6877,13 +6973,22 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     kanban/boards/cookai/workspaces/t_a6acd07d/root-cause.md. Kept in one place
     so the two transitions can't drift.
     """
-    undone_parents = conn.execute(
-        "SELECT 1 FROM task_links l "
-        "JOIN tasks p ON p.id = l.parent_id "
-        "WHERE l.child_id = ? "
-        "AND p.status NOT IN ('done', 'archived') LIMIT 1",
-        (task_id,),
-    ).fetchone()
+    if _task_links_has_edge_state(conn):
+        undone_parents = conn.execute(
+            "SELECT 1 FROM task_links l "
+            "JOIN tasks p ON p.id = l.parent_id "
+            "WHERE l.child_id = ? AND l.edge_state = 'active' "
+            "AND p.status NOT IN ('done', 'archived') LIMIT 1",
+            (task_id,),
+        ).fetchone()
+    else:
+        undone_parents = conn.execute(
+            "SELECT 1 FROM task_links l "
+            "JOIN tasks p ON p.id = l.parent_id "
+            "WHERE l.child_id = ? "
+            "AND p.status NOT IN ('done', 'archived') LIMIT 1",
+            (task_id,),
+        ).fetchone()
     return "todo" if undone_parents else "ready"
 
 
