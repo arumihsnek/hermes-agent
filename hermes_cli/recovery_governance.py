@@ -12,10 +12,11 @@ import json
 import re
 import secrets
 import sqlite3
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 
 AUTHORIZED = "AUTHORIZED"
@@ -148,8 +149,8 @@ def ensure_governance_schema(conn: sqlite3.Connection) -> None:
 
 def install_mutation_policy(conn: sqlite3.Connection, policy: MutationPolicy) -> None:
     """Persist the exact executor allowlist bound to one task and gate."""
-    validate_declared_sha(policy.from_sha, authoritative=True)
-    validate_declared_sha(policy.to_sha, authoritative=True)
+    validate_declared_sha(policy.from_sha, authoritative=True, repo=policy.repo)
+    validate_declared_sha(policy.to_sha, authoritative=True, repo=policy.repo)
     gate = conn.execute(
         "SELECT nonce, task_id, gate_id, consumption_state, revoked_at FROM recovery_authorizations WHERE gate_id=?",
         (policy.gate_id,),
@@ -194,11 +195,39 @@ def load_mutation_policy(conn: sqlite3.Connection, task_id: str) -> MutationPoli
     )
 
 
-def validate_declared_sha(value: Optional[str], *, authoritative: bool) -> ShaValidation:
+def validate_declared_sha(
+    value: Optional[str],
+    *,
+    authoritative: bool,
+    repo: Optional[Union[str, Path]] = None,
+) -> ShaValidation:
+    """Validate a declared Git/evidence identity.
+
+    Syntactic layer: an authoritative SHA must be exactly 40 hexadecimal
+    characters. Blocker B4 (review1086 finding 4): when ``repo`` is bound,
+    the authoritative path additionally resolves the text as a real Git
+    object (``git cat-file -e``), so arbitrary 40-hex strings that name
+    nothing in the repository are rejected. Historical/legacy readers pass
+    ``authoritative=False`` and keep receiving a readable, flagged result.
+    """
     text = str(value or "").strip()
     valid = bool(_FULL_SHA.fullmatch(text))
     if authoritative and not valid:
         raise ValueError("authoritative git/evidence SHA must be exactly 40 hexadecimal characters")
+    if authoritative and valid and repo is not None:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo), "cat-file", "-e", f"{text}^{{object}}"],
+                check=True, capture_output=True, timeout=10,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise ValueError(
+                f"authoritative SHA does not resolve to a Git object in {repo}"
+            ) from exc
+        if proc.returncode != 0:
+            raise ValueError(
+                f"authoritative SHA does not resolve to a Git object in {repo}"
+            )
     return ShaValidation(
         value=text,
         valid=valid,
@@ -248,6 +277,7 @@ def materialize_human_gate(
     issued_at: Optional[int] = None,
     expires_at: Optional[int] = None,
     provenance: Optional[dict[str, Any]] = None,
+    repo: Optional[Union[str, Path]] = None,
 ) -> str:
     """Materialize a previously validated human YES into executable authority."""
     if decision != "YES":
@@ -257,29 +287,50 @@ def materialize_human_gate(
     if not isinstance(provenance, dict) or provenance.get("validated") is not True:
         raise ValueError("human evidence provenance must explicitly be marked validated")
     if candidate_from_sha is not None:
-        validate_declared_sha(candidate_from_sha, authoritative=True)
+        validate_declared_sha(candidate_from_sha, authoritative=True, repo=repo)
     if candidate_to_sha is not None:
-        validate_declared_sha(candidate_to_sha, authoritative=True)
+        validate_declared_sha(candidate_to_sha, authoritative=True, repo=repo)
     now = int(time.time()) if issued_at is None else int(issued_at)
     if expires_at is not None and int(expires_at) <= now:
         raise ValueError("authorization expiry must be in the future")
     nonce = nonce or secrets.token_urlsafe(24)
     payload = json.dumps(provenance, sort_keys=True, separators=(",", ":"))
-    conn.execute(
-        """INSERT INTO recovery_authorizations(
-            gate_id, decision, scope, task_id, candidate_from_sha,
-            candidate_to_sha, authority_ref, review_run_id, nonce,
-            issued_at, expires_at, consumption_state, authorization_version,
-            provenance
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (gate_id, decision, scope, task_id, candidate_from_sha, candidate_to_sha,
-         authority_ref, review_run_id, nonce, now, expires_at, AUTHORIZED,
-         AUTH_VERSION, payload),
-    )
-    # Binding is explicit and durable.  A comment itself never writes this
-    # column; the caller must invoke this validated materialization primitive.
-    conn.execute("UPDATE tasks SET authority_gate_id=? WHERE id=?", (gate_id, task_id))
-    return gate_id
+    from hermes_cli.kanban_db import write_txn
+
+    def work() -> str:
+        # Blocker B3 (review1086 finding 3): the gate and its task binding are
+        # one atomic unit. The target task must exist; a duplicate gate_id or
+        # reused nonce fails instead of being silently swallowed; and the
+        # UPDATE must actually bind exactly one row — any failure rolls back
+        # BOTH statements so no orphan/partial auth row can survive.
+        exists = conn.execute(
+            "SELECT 1 FROM tasks WHERE id=?", (task_id,)
+        ).fetchone()
+        if not exists:
+            raise ValueError(f"target task does not exist: {task_id}")
+        conn.execute(
+            """INSERT INTO recovery_authorizations(
+                gate_id, decision, scope, task_id, candidate_from_sha,
+                candidate_to_sha, authority_ref, review_run_id, nonce,
+                issued_at, expires_at, consumption_state, authorization_version,
+                provenance
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (gate_id, decision, scope, task_id, candidate_from_sha, candidate_to_sha,
+             authority_ref, review_run_id, nonce, now, expires_at, AUTHORIZED,
+             AUTH_VERSION, payload),
+        )
+        cur = conn.execute(
+            "UPDATE tasks SET authority_gate_id=? WHERE id=?",
+            (gate_id, task_id),
+        )
+        if cur.rowcount != 1:
+            raise ValueError("gate+task binding failed; transaction rolled back")
+        return gate_id
+
+    if getattr(conn, "in_transaction", False):
+        return work()
+    with write_txn(conn):
+        return work()
 
 
 def revoke_authorization(conn: sqlite3.Connection, gate_id: str, *, reason: str) -> bool:
@@ -305,6 +356,50 @@ def _task_row(conn: sqlite3.Connection, task_id: str):
         "SELECT id, governance_operation, candidate_from_sha, candidate_to_sha, authority_gate_id "
         "FROM tasks WHERE id=?", (task_id,)
     ).fetchone()
+
+
+def ready_transition_authority(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    source_status: str,
+) -> Optional[str]:
+    """Gate every transition into READY/claimable state on durable authority.
+
+    Blocker B2 (review1086 finding 2): ``unblock_task``,
+    ``reopen_review_task``, and ``reconcile_orphaned_running`` all wrote
+    READY without consulting the authorization ledger; claim was the only
+    later defense. This predicate is the shared fail-closed edge:
+
+    * explicit-blocked tasks stay blocked — a revoked gate must never
+      launder an explicit human hold back into a claimable state;
+    * side-effectful tasks without valid (bound, unused, non-revoked)
+      authority are denied with a reason string;
+    * ordinary non-governed tasks return ``None`` (allowed).
+
+    Returns ``None`` when the transition may proceed, otherwise the denial
+    reason. Callers must keep the task in its current (non-READY) status.
+    """
+    row = conn.execute(
+        "SELECT explicit_blocked, governance_operation FROM tasks WHERE id=?",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return "task_missing"
+    if bool(row["explicit_blocked"]):
+        # Sticky explicit block: only a fresh, validated materialization or an
+        # explicit operator unblock of a NON-governed task may clear it. For a
+        # governed task whose authority is gone, sticky wins over unblock.
+        ok, reason = authority_status(conn, task_id)
+        if not ok:
+            return f"explicit_sticky_block:{reason}"
+        return None
+    if not is_side_effectful_operation(row["governance_operation"]):
+        return None
+    ok, reason = authority_status(conn, task_id)
+    if not ok:
+        return reason
+    return None
 
 
 def authority_status(
@@ -339,11 +434,18 @@ def authority_status(
     expected_scope = scope or op
     if gate["scope"] not in (expected_scope, "recovery", "all"):
         return False, "authority_scope_mismatch"
+    # Blocker B1 (review1086 finding 1): candidate binding is MANDATORY for
+    # governed operations. A side-effectful task that does not declare its own
+    # from/to SHAs can never be authorized by a gate carrying arbitrary
+    # candidate identity — the binding must exist on the task row itself and
+    # match the gate exactly. Missing binding denies, it does not default.
     expected_from = from_sha or row["candidate_from_sha"]
     expected_to = to_sha or row["candidate_to_sha"]
-    if expected_from is not None and gate["candidate_from_sha"] != expected_from:
+    if not expected_from or not expected_to:
+        return False, "authority_candidate_binding_missing"
+    if gate["candidate_from_sha"] != expected_from:
         return False, "authority_candidate_mismatch"
-    if expected_to is not None and gate["candidate_to_sha"] != expected_to:
+    if gate["candidate_to_sha"] != expected_to:
         return False, "authority_candidate_mismatch"
     return True, None
 

@@ -63,9 +63,22 @@ def _gate(conn, task_id, *, from_sha="a" * 40, to_sha="b" * 40, expires_at=None)
 
 def test_recovery_without_gate_cannot_be_ready_or_claimed(tmp_path):
     conn, _ = _conn(tmp_path)
+    # Blocker B1/B5 remediation: creating a side-effectful task WITHOUT its
+    # candidate binding now fails closed at the creation boundary itself.
+    with pytest.raises(ValueError, match="candidate_from_sha"):
+        kb.create_task(
+            conn, title="restore", assignee="operator", created_by="coder",
+            operation="recovery", initial_status="running",
+        )
+    assert conn.execute(
+        "SELECT COUNT(*) FROM tasks WHERE title='restore'"
+    ).fetchone()[0] == 0
+    # A bound governed task without any materialized gate stays blocked,
+    # cannot promote via recompute, and cannot be claimed.
     task_id = kb.create_task(
         conn, title="restore", assignee="operator", created_by="coder",
         operation="recovery", initial_status="running",
+        candidate_from_sha="a" * 40, candidate_to_sha="b" * 40,
     )
     task = kb.get_task(conn, task_id)
     assert task.status == "blocked"
@@ -83,6 +96,7 @@ def test_gate_candidate_scope_expiry_and_revocation_are_fail_closed(tmp_path):
     task_id = kb.create_task(
         conn, title="restore", assignee="operator", created_by="operator",
         operation="recovery", initial_status="blocked",
+        candidate_from_sha="a" * 40, candidate_to_sha="b" * 40,
     )
     assert _gate(conn, task_id)
     assert authority_status(conn, task_id, operation="recovery", from_sha="a" * 40, to_sha="b" * 40) == (True, None)
@@ -98,6 +112,7 @@ def test_authority_consumption_is_atomic_and_burns_after_started(tmp_path):
     task_id = kb.create_task(
         conn, title="restore", assignee="operator", created_by="operator",
         operation="recovery", initial_status="blocked",
+        candidate_from_sha="a" * 40, candidate_to_sha="b" * 40,
     )
     _gate(conn, task_id)
     # A gate is only reserved once, even through two independent connections.
@@ -126,7 +141,8 @@ def test_claim_boundary_reserves_governed_task_and_binds_run(tmp_path):
     conn, _ = _conn(tmp_path)
     task_id = kb.create_task(
         conn, title="restore", assignee="operator", operation="recovery",
-        initial_status="blocked",
+        initial_status="blocked", candidate_from_sha="a" * 40,
+        candidate_to_sha="b" * 40,
     )
     _gate(conn, task_id)
     assert kb.unblock_task(conn, task_id) is True
@@ -152,10 +168,19 @@ def test_real_terminal_preflight_uses_durable_policy_for_git_aliases(tmp_path):
     (repo / "file").write_text("baseline\n")
     subprocess.run(["git", "-C", str(repo), "add", "file"], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-qm", "baseline"], check=True)
+    # Blocker B4 remediation: every declared SHA below must be a real Git
+    # object in the bound repo — arbitrary 40-hex strings are rejected.
+    (repo / "file").write_text("rollback-target\n")
+    subprocess.run(["git", "-C", str(repo), "add", "file"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "target"], check=True)
+    to_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    (repo / "file").write_text("current-head\n")
+    subprocess.run(["git", "-C", str(repo), "add", "file"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "head"], check=True)
     from_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-    to_sha = "b" * 40
     conn, _ = _conn(tmp_path)
-    task_id = kb.create_task(conn, title="restore", operation="recovery", initial_status="blocked")
+    task_id = kb.create_task(conn, title="restore", operation="recovery", initial_status="blocked",
+                   candidate_from_sha=from_sha, candidate_to_sha=to_sha)
     _gate(conn, task_id, from_sha=from_sha, to_sha=to_sha)
     nonce = conn.execute("SELECT nonce FROM recovery_authorizations").fetchone()[0]
     install_mutation_policy(conn, MutationPolicy(
@@ -198,7 +223,8 @@ def test_structured_policy_blocks_equivalent_git_bypasses():
 def test_guarded_mutation_marks_started_before_callback_and_burns_on_crash(tmp_path):
     from hermes_cli.recovery_governance import execute_guarded_mutation, MutationPolicy
     conn, _ = _conn(tmp_path)
-    task_id = kb.create_task(conn, title="restore", operation="recovery", initial_status="blocked")
+    task_id = kb.create_task(conn, title="restore", operation="recovery", initial_status="blocked",
+                   candidate_from_sha="a" * 40, candidate_to_sha="b" * 40)
     _gate(conn, task_id)
     assert reserve_authority(conn, task_id, run_id=9) is True
     policy = MutationPolicy(
@@ -251,7 +277,8 @@ def test_legacy_rows_and_legitimate_root_tasks_remain_usable(tmp_path):
 
 def test_revoked_unused_gate_cannot_be_reserved(tmp_path):
     conn, _ = _conn(tmp_path)
-    task_id = kb.create_task(conn, title="revoked", operation="recovery", initial_status="blocked")
+    task_id = kb.create_task(conn, title="revoked", operation="recovery", initial_status="blocked",
+                   candidate_from_sha="a" * 40, candidate_to_sha="b" * 40)
     _gate(conn, task_id)
     conn.execute(
         "UPDATE recovery_authorizations SET revoked_at=?, revocation_reason=?",
@@ -307,7 +334,8 @@ def test_sha_validation_flags_historical_but_rejects_authoritative():
 
 def test_comment_yes_is_not_authority_without_validated_materialization(tmp_path):
     conn, _ = _conn(tmp_path)
-    task_id = kb.create_task(conn, title="historical restore", operation="recovery", initial_status="blocked")
+    task_id = kb.create_task(conn, title="historical restore", operation="recovery", initial_status="blocked",
+                   candidate_from_sha="a" * 40, candidate_to_sha="b" * 40)
     with pytest.raises(ValueError, match="validated"):
         materialize_human_gate(
             conn, gate_id="comment-only", decision="YES", scope="recovery",

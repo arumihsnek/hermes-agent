@@ -3264,6 +3264,18 @@ def create_task(
         validate_declared_sha(candidate_from_sha, authoritative=True)
     if candidate_to_sha is not None:
         validate_declared_sha(candidate_to_sha, authoritative=True)
+    # Blocker B5 (review1086 finding 1/5): candidate binding is expressed and
+    # enforced at every public creation boundary. A side-effectful task must
+    # declare BOTH candidate SHAs; a partial or missing binding is rejected
+    # instead of being created unbound (an unbound governed task can never be
+    # authorized, so creating it would only manufacture a dead end).
+    if is_side_effectful_operation(operation) and not (
+        candidate_from_sha and candidate_to_sha
+    ):
+        raise ValueError(
+            "side-effectful operations require both candidate_from_sha and "
+            "candidate_to_sha (40-hex) at creation"
+        )
     if provider_override and not model_override:
         raise ValueError("provider_override requires a model_override")
     assignee = _canonical_assignee(assignee)
@@ -7061,6 +7073,16 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
             "SELECT status FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
+        if current and current["status"] == "blocked":
+            # Blocker B2 (review1086 finding 2): unblock is a READY-writing
+            # edge. A governed task with missing/consumed/revoked authority —
+            # or any task under a sticky explicit block whose authority is
+            # gone — must not yield READY. Fail closed inside the txn.
+            from hermes_cli.recovery_governance import ready_transition_authority
+            denial = ready_transition_authority(conn, task_id, source_status="blocked")
+            if denial:
+                _append_event(conn, task_id, "unblock_denied", {"reason": denial})
+                return False
         resume_status = (
             _resume_status_from_events(conn, task_id)
             if current and current["status"] == "blocked"
@@ -7123,6 +7145,14 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
     """
     now = int(time.time())
     with write_txn(conn):
+        # Blocker B2 (review1086 finding 2): review reopen is also a
+        # READY-writing edge and must fail closed for governed tasks without
+        # valid authority or under a sticky explicit block.
+        from hermes_cli.recovery_governance import ready_transition_authority
+        denial = ready_transition_authority(conn, task_id, source_status="review")
+        if denial:
+            _append_event(conn, task_id, "reopen_denied", {"reason": denial})
+            return False
         _reclaim_dangling_run(
             conn, task_id, statuses=("review",), now=now,
             note="invariant recovery on review reopen",
@@ -8879,6 +8909,18 @@ def reconcile_orphaned_running(
             )
             continue
         with write_txn(conn):
+            # Blocker B2 (review1086 finding 2): reconciliation writes READY
+            # and must fail closed for governed tasks without valid authority
+            # or under a sticky explicit block. The orphan stays 'running'
+            # with broken bookkeeping rather than becoming claimable; an
+            # operator must materialize fresh authority to release it.
+            from hermes_cli.recovery_governance import ready_transition_authority
+            denial = ready_transition_authority(conn, tid, source_status="running")
+            if denial:
+                _append_event(
+                    conn, tid, "reconcile_denied", {"reason": denial},
+                )
+                continue
             cur = conn.execute(
                 "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, "

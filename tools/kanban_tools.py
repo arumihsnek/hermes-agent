@@ -2255,6 +2255,47 @@ KANBAN_CREATE_SCHEMA = {
                     "'running', which preserves the usual dispatch path."
                 ),
             },
+            "operation": {
+                "type": "string",
+                "enum": ["recovery", "update", "deploy", "restart", "promotion", "traffic_switch", "git_mutation"],
+                "description": (
+                    "Risk-classified operation type. Any side-effectful "
+                    "operation requires a typed machine Human Gate: the task "
+                    "is created explicit-blocked and stays non-claimable "
+                    "until a validated gate bound to this task's candidate "
+                    "identity is materialized. Omit for ordinary tasks."
+                ),
+            },
+            "from_sha": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": (
+                    "Exact 40-hex lowercase candidate source SHA. REQUIRED "
+                    "together with to_sha whenever 'operation' is set — a "
+                    "governed task without an explicit candidate binding can "
+                    "never be authorized."
+                ),
+            },
+            "to_sha": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": (
+                    "Exact 40-hex lowercase candidate target SHA. REQUIRED "
+                    "together with from_sha whenever 'operation' is set — a "
+                    "governed task without an explicit candidate binding can "
+                    "never be authorized."
+                ),
+            },
+            "authority_gate": {
+                "type": "string",
+                "description": (
+                    "Canonical typed Human Gate id to bind at creation. Must "
+                    "reference an existing AUTHORIZED, non-revoked gate whose "
+                    "task_id matches this new task and whose candidate SHAs "
+                    "match from_sha/to_sha; otherwise creation fails closed "
+                    "into explicit-blocked without authority."
+                ),
+            },
             "skills": {
                 "type": "array",
                 "items": {"type": "string"},
