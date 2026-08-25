@@ -3101,7 +3101,7 @@ def terminal_tool(
                 return json.dumps({
                     "output": "",
                     "exit_code": 1,
-                    "error": f"Governance denied ({reason}): {reason}",
+                    "error": f"Governance denied ({reason})",
                     "status": "blocked",
                 }, ensure_ascii=False)
 

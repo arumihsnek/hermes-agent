@@ -564,10 +564,38 @@ def enforce_mutation(
         raise MutationDenied("side_effect_budget_exceeded")
 
 
+# Read-only Git subcommands: never a governed mutation on their own (B6
+# carve-out). Anything not listed here falls through to semantic mutation
+# classification and, failing that, the conservative generic class.
+_GIT_READ_ONLY_SUBCOMMANDS = frozenset({
+    "status", "log", "diff", "show", "rev-parse", "cat-file", "ls-files",
+    "ls-tree", "describe", "blame", "grep", "help", "version",
+    "check-ref-format", "for-each-ref", "verify-commit", "verify-tag",
+    "count-objects", "rev-list", "merge-base", "shortlog", "name-rev",
+})
+
+
 def classify_git_mutation(command: str) -> Optional[str]:
-    """Classify Git writes semantically so aliases cannot evade a regex denylist."""
+    """Classify Git writes semantically so aliases cannot evade a regex denylist.
+
+    Blocker B6 (review1086 finding 6): only potentially-mutating Git usage is
+    classified as governed. Genuinely read-only plumbing/porcelain (``git
+    status``, ``log``, ``diff``, ``rev-parse``, ``cat-file``, ...) returns
+    ``None`` so safe ordinary terminal usage never reaches the structured
+    policy boundary. A command mixing read-only and mutating invocations
+    (``git status && git reset --hard X``) is classified by its worst member,
+    so composition cannot launder a mutation through a read-only prefix.
+    """
     text = str(command or "").lower()
     if not re.search(r"(?:^|[;&|\n(])\s*(?:sudo\s+)?git\s+", text):
+        return None
+    # Every ``git`` invocation in the command must be read-only for the
+    # carve-out to apply; one mutating subcommand governs the whole command.
+    subcommands = re.findall(
+        r"(?:^|[;&|\n(])\s*(?:sudo\s+)?git\s+(?:--?\S+\s+)*([a-z][a-z0-9-]*)",
+        text,
+    )
+    if subcommands and all(sc in _GIT_READ_ONLY_SUBCOMMANDS for sc in subcommands):
         return None
     if re.search(r"\bgit\s+read-tree\b", text):
         return "read_tree"
