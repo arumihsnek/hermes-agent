@@ -554,6 +554,41 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_unlink.add_argument("parent_id")
     p_unlink.add_argument("child_id")
 
+    # --- rewire: soft-retire with replacement provenance (CANONICAL, generic) ---
+    p_retire = sub.add_parser(
+        "retire",
+        help="Soft-retire an ACTIVE dependency edge (no DELETE) with replacement provenance",
+        description=(
+            "Idempotently moves an edge active->retired|rebound with provenance "
+            "(replaced_by_parent_id, recovery_relation_id, retired_at, retired_by). "
+            "Retired edges carry NO gating power. Requires an existing ACTIVE edge "
+            "and a live replacement parent. Guard: no orphan. Generic primitive usable "
+            "by CLI/TUI/controller — not a V4-only script."
+        ),
+    )
+    p_retire.add_argument("parent_id", help="Parent endpoint of the edge to retire")
+    p_retire.add_argument("child_id", help="Child endpoint of the edge to retire")
+    p_retire.add_argument("--replaced-by", required=True, help="Replacement parent task id (must exist and not be archived)")
+    p_retire.add_argument("--recovery", required=True, help="Stable rewire-run correlation id (e.g. rewire-run-1)")
+    p_retire.add_argument("--by", dest="retired_by", default=None, help="Actor (default: HERMES_PROFILE / controller)")
+    p_retire.add_argument("--state", choices=["retired", "rebound"], default="retired", help="Target edge_state (default: retired)")
+    p_retire.add_argument("--json", action="store_true", help="Emit JSON")
+
+    p_rewire = sub.add_parser(
+        "rewire",
+        help="Atomically apply a rolling-rewire manifest (ADD-then-RETIRE in one txn)",
+        description=(
+            "Canonical batch primitive for rolling V4 rewires. Applies a manifest "
+            "with edges_to_add_active / edges_to_retire_soft / edges_to_keep_active "
+            "atomically in one write_txn with cycle / no-orphan / active-dead-parent "
+            "guards and manifest-hash provenance. Fail-closed. Idempotent. Exact board scoped."
+        ),
+    )
+    p_rewire.add_argument("--manifest", required=True, help="Path to rewire-manifest.json")
+    p_rewire.add_argument("--dry-run", action="store_true", help="Validate and report without mutating")
+    p_rewire.add_argument("--copy", default=None, metavar="<path>", help="When --dry-run, validate against a copy at this path instead of live DB")
+    p_rewire.add_argument("--json", action="store_true", help="Emit JSON")
+
     # --- claim ---
     p_claim = sub.add_parser(
         "claim",
@@ -1120,6 +1155,8 @@ def kanban_command(args: argparse.Namespace) -> int:
             "diag":     _cmd_diagnostics,
             "link":     _cmd_link,
             "unlink":   _cmd_unlink,
+            "retire":   _cmd_retire,
+            "rewire":   _cmd_rewire,
             "claim":    _cmd_claim,
             "comment":  _cmd_comment,
             "attach":   _cmd_attach,
@@ -2080,6 +2117,120 @@ def _cmd_unlink(args: argparse.Namespace) -> int:
         print(f"No such link: {args.parent_id} -> {args.child_id}", file=sys.stderr)
         return 1
     print(f"Unlinked {args.parent_id} -> {args.child_id}")
+    return 0
+
+
+def _cmd_retire(args: argparse.Namespace) -> int:
+    try:
+        with kb.connect_closing() as conn:
+            res = kb.soft_retire_edge(
+                conn,
+                args.parent_id, args.child_id,
+                replaced_by_parent_id=args.replaced_by,
+                recovery_relation_id=args.recovery,
+                retired_by=args.retired_by,
+                edge_state=args.state,
+            )
+    except ValueError as exc:
+        print(f"kanban retire: {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2, default=str))
+    else:
+        row = res.get("row") or {}
+        if res.get("already_retired"):
+            print(f"Already retired {args.parent_id} -> {args.child_id} state={row.get('edge_state')} replaced_by={row.get('replaced_by_parent_id')}")
+        else:
+            print(f"Retired {args.parent_id} -> {args.child_id} state={row.get('edge_state')} replaced_by={row.get('replaced_by_parent_id')} recovery={row.get('recovery_relation_id')}")
+    return 0
+
+
+def _cmd_rewire(args: argparse.Namespace) -> int:
+    manifest_path = Path(args.manifest).expanduser()
+    if not manifest_path.is_file():
+        print(f"kanban rewire: no such manifest: {manifest_path}", file=sys.stderr)
+        return 1
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"kanban rewire: cannot parse manifest: {exc}", file=sys.stderr)
+        return 2
+    want_json = bool(getattr(args, "json", False))
+    # --dry-run --copy: validate against a copy so the live DB is untouched
+    # but all guards still execute transactionally.
+    if args.dry_run and args.copy:
+        import shutil as _sh
+        copy_path = Path(args.copy).expanduser()
+        db_path = kb.kanban_db_path()
+        # kanban_command already pinned --board via scoped_current_board, so
+        # kanban_db_path() resolves to the scoped board without passing it.
+        try:
+            _sh.copy2(str(db_path), str(copy_path))
+        except Exception as exc:
+            print(f"kanban rewire: copy failed: {exc}", file=sys.stderr)
+            return 1
+        for suffix in ("-wal", "-shm"):
+            src = Path(str(db_path) + suffix)
+            if src.is_file():
+                try:
+                    _sh.copy2(str(src), str(copy_path) + suffix)
+                except Exception:
+                    pass
+        import sqlite3 as _sql
+        # isolation_level=None (autocommit): apply_rewire_manifest drives its own
+        # explicit BEGIN via write_txn; a default-isolation connection would hold
+        # an implicit txn from the migration DDL and make write_txn raise
+        # "already inside a transaction".
+        con_copy = _sql.connect(str(copy_path), isolation_level=None)
+        con_copy.row_factory = _sql.Row
+        try:
+            kb._migrate_task_links_edge_contract(con_copy)
+        except Exception:
+            pass
+        try:
+            res = kb.apply_rewire_manifest(con_copy, manifest, dry_run=False, emit_events=True,
+                                           check_board_scope=manifest.get("board_slug"))
+        except ValueError as exc:
+            print(f"kanban rewire: {exc}", file=sys.stderr)
+            con_copy.close()
+            return 1
+        finally:
+            try:
+                con_copy.commit()
+                con_copy.close()
+            except Exception:
+                pass
+        if want_json:
+            print(json.dumps(res, indent=2, default=str))
+        else:
+            print(f"Dry-run (copy={copy_path}): added={res['added']} retired={res['retired']} already_applied={res.get('already_applied')} before={res['before']} after={res.get('after')}")
+        return 0
+    if args.dry_run:
+        try:
+            with kb.connect_closing() as conn:
+                res = kb.apply_rewire_manifest(conn, manifest, dry_run=True,
+                                               check_board_scope=manifest.get("board_slug"))
+        except ValueError as exc:
+            print(f"kanban rewire: {exc}", file=sys.stderr)
+            return 1
+        if want_json:
+            print(json.dumps(res, indent=2, default=str))
+        else:
+            print(f"Dry-run: would_add={res['would_add']} would_retire={res['would_retire']} before={res['before']} hash={res.get('manifest_hash')}")
+        return 0
+    # Live apply — board is routed via the global --board pin (scoped_current_board)
+    check_scope = manifest.get("board_slug")
+    try:
+        with kb.connect_closing() as conn:
+            res = kb.apply_rewire_manifest(conn, manifest, dry_run=False, emit_events=True,
+                                           check_board_scope=check_scope)
+    except ValueError as exc:
+        print(f"kanban rewire: {exc}", file=sys.stderr)
+        return 1
+    if want_json:
+        print(json.dumps(res, indent=2, default=str))
+    else:
+        print(f"Applied rewire: added={res['added']} retired={res['retired']} already_applied={res.get('already_applied')} before={res['before']} after={res.get('after')} hash={res.get('manifest_hash')}")
     return 0
 
 

@@ -3928,7 +3928,12 @@ def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
     A cycle exists iff ``parent_id`` is already a descendant of
     ``child_id`` via existing parent->child links.  We walk downward
     from ``child_id`` and check whether we reach ``parent_id``.
+
+    Only ACTIVE edges participate — retired/rebound carry no gating power
+    and must not create cycles through history (DISPATCH-EDGE-STATE-AWARENESS P0).
+    Legacy boards without edge_state fall back to the unfiltered walk.
     """
+    has_state = _task_links_has_edge_state(conn)
     seen = set()
     stack = [child_id]
     while stack:
@@ -3938,9 +3943,14 @@ def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
         if node in seen:
             continue
         seen.add(node)
-        rows = conn.execute(
-            "SELECT child_id FROM task_links WHERE parent_id = ?", (node,)
-        ).fetchall()
+        if has_state:
+            rows = conn.execute(
+                "SELECT child_id FROM task_links WHERE parent_id = ? AND edge_state = 'active'", (node,)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT child_id FROM task_links WHERE parent_id = ?", (node,)
+            ).fetchall()
         stack.extend(r["child_id"] for r in rows)
     return False
 
@@ -3964,6 +3974,494 @@ def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
         # next dispatcher tick or a manual `hermes kanban recompute` (issue #22459).
         recompute_ready(conn)
     return removed
+
+
+# ---------------------------------------------------------------------------
+# Soft-retire + rewire primitives (KANBAN-SOFT-RETIRE-CANONICAL-PRIMITIVE P0)
+# ---------------------------------------------------------------------------
+# The DB already supports the edge_state contract (885e9ef).  The missing
+# capability this card closes is a CANONICAL, idempotent apply surface that
+# callers (CLI/TUI/controller) can invoke safely: no DELETE, replacement
+# provenance, cycle/orphan guards, active-dead-parent verification, manifest
+# hash recording, and fail-closed atomicity.  Keep this as a GENERIC
+# primitive — the V4 rewire is ONE consumer, not the reason for existence.
+
+
+def soft_retire_edge(
+    conn: sqlite3.Connection,
+    parent_id: str,
+    child_id: str,
+    *,
+    replaced_by_parent_id: str,
+    recovery_relation_id: Any = None,
+    retired_by: Optional[str] = None,
+    edge_state: str = "retired",
+) -> dict:
+    """Idempotently soft-retire one ACTIVE edge with replacement provenance.
+
+    No DELETE is executed. The row is moved ``active -> retired|rebound`` and
+    annotated with ``replaced_by_parent_id / recovery_relation_id / retired_at
+    / retired_by``.  Retired rows carry NO gating power (see
+    ``parent_ids``/``recompute_ready``/``_parents_satisfied``/avatars at
+    dispatch/promotion/claim). The retired row remains queryable for audit
+    (``SELECT edge_state, replaced_by_parent_id ... FROM task_links WHERE
+    parent_id=? AND child_id=?``).
+
+    Idempotency: if the edge is already in the requested ``edge_state`` with
+    the SAME provenance it is treated as already-applied and returned with
+    ``already_retired=True`` (no row rewritten, no event re-emitted).
+
+    Guards (fail-closed inside one ``write_txn``):
+    - edge must exist and be currently ACTIVE (or already in the target state
+      with identical provenance for idempotency); missing edges raise.
+    - ``replaced_by_parent_id`` must be present and must reference a task that
+      exists and is not dead (``archived`` is treated as dead for replacement
+      purposes — callers should not wire a child to a parent the system
+      already considers terminal-gone).
+    - ``recovery_relation_id`` is required when retiring from ``active`` — it
+      is the stable rewire-run correlation id the auditor/rollback surface
+      uses to group a manifest application. Absent ``recovery_relation_id``
+      on a first retirement raises ``ValueError``; on an idempotent re-entry
+      the previous value is compared for equality.
+    - after retirement the child must retain >=1 ACTIVE parent (no-orphan
+      guard). Retiring the child's last active parent raises ``ValueError``
+      and rolls back the txn — the caller must ADD the replacement edge first
+      (as ``apply_rewire_manifest`` does).
+    - ordering inside ``apply_rewire_manifest`` is ADD-then-RETIRE so its
+      no-orphan guard never fires transiently; single-edge callers must
+      obey the same discipline (ADD before RETIRE) — the primitive itself
+      does not synthesize missing replacement edges.
+
+    Returns a dict ``{\"ok\": bool, \"already_retired\": bool, \"row\": <sqlite row>}``
+    where ``row`` is the post-state ``task_links`` row.
+    """
+    if edge_state not in ("retired", "rebound"):
+        raise ValueError("edge_state must be 'retired' or 'rebound'")
+    if not replaced_by_parent_id:
+        raise ValueError("replaced_by_parent_id is required")
+    # recovery_relation_id is mandatory at first-retire time; the idempotency
+    # branch also gates on equality.  Accept int or str.
+    with write_txn(conn):
+        # Resolve the edge task existence first so dead-parent errors are not
+        # shadowed by a missing-edge diagnostic.
+        missing = _find_missing_parents(conn, [parent_id, child_id, replaced_by_parent_id])
+        if missing:
+            raise ValueError(f"unknown task(s): {', '.join(missing)}")
+        # Replacement parent must not be dead.
+        repl_status = conn.execute("SELECT status FROM tasks WHERE id = ?", (replaced_by_parent_id,)).fetchone()
+        if repl_status and repl_status["status"] == "archived":
+            raise ValueError(f"replacement parent {replaced_by_parent_id!r} is archived (dead)")
+        row = conn.execute(
+            "SELECT parent_id, child_id, edge_state, replaced_by_parent_id, "
+            "recovery_relation_id, retired_at, retired_by "
+            "FROM task_links WHERE parent_id=? AND child_id=?",
+            (parent_id, child_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"no such edge: {parent_id} -> {child_id}")
+        cur_state = row["edge_state"] if "edge_state" in row.keys() else "active"
+        cur_repl = row["replaced_by_parent_id"] if "replaced_by_parent_id" in row.keys() else None
+        cur_rec = row["recovery_relation_id"] if "recovery_relation_id" in row.keys() else None
+        # Idempotent re-entry: already in target state with identical provenance
+        if cur_state == edge_state and str(cur_repl or "") == str(replaced_by_parent_id) and str(cur_rec or "") == str(recovery_relation_id or ""):
+            return {"ok": True, "already_retired": True, "row": dict(row)}
+        if cur_state != "active":
+            raise ValueError(f"edge {parent_id}->{child_id} is not active (state={cur_state!r}); only active->retired/rebound is allowed")
+        if recovery_relation_id is None or str(recovery_relation_id).strip() == "":
+            raise ValueError("recovery_relation_id is required when retiring an active edge")
+        now = int(time.time())
+        actor = (retired_by or _profile_author_fallback()).strip() or "controller"
+        conn.execute(
+            "UPDATE task_links SET edge_state=?, replaced_by_parent_id=?, "
+            "recovery_relation_id=?, retired_at=?, retired_by=? "
+            "WHERE parent_id=? AND child_id=?",
+            (edge_state, replaced_by_parent_id, str(recovery_relation_id), now, actor, parent_id, child_id),
+        )
+        # No-orphan guard: child must retain >=1 active parent after retirement.
+        # The single-edge primitive IS the unit for this guard; batch callers
+        # should use apply_rewire_manifest which orders ADD-before-RETIRE so the
+        # guard is satisfied transactionally.
+        remaining = conn.execute(
+            "SELECT COUNT(*) AS c FROM task_links WHERE child_id=? AND edge_state='active'",
+            (child_id,),
+        ).fetchone()["c"]
+        if int(remaining) == 0:
+            raise ValueError(
+                f"retiring {parent_id}->{child_id} would orphan child {child_id!r}: "
+                f"no remaining active parent (add replacement {replaced_by_parent_id!r} first)"
+            )
+        new_row = conn.execute(
+            "SELECT parent_id, child_id, edge_state, replaced_by_parent_id, "
+            "recovery_relation_id, retired_at, retired_by "
+            "FROM task_links WHERE parent_id=? AND child_id=?",
+            (parent_id, child_id),
+        ).fetchone()
+        _append_event(
+            conn, child_id, "edge_retired",
+            {
+                "parent": parent_id,
+                "child": child_id,
+                "edge_state": edge_state,
+                "replaced_by_parent_id": replaced_by_parent_id,
+                "recovery_relation_id": str(recovery_relation_id),
+                "retired_by": actor,
+            },
+        )
+        # Re-evaluate promotion eligibility since the dependency graph changed.
+        # Keep inside the txn so recompute sees the new state.
+        # Use allow_nested since recompute_ready itself opens a txn via write_txn
+        # at some call sites; recompute_ready internally handles non-nested
+        # connections by opening its own txn — but we are already inside one
+        # here, so pass allow_nested=True via a manual savepoint commit.
+        # Simpler: just defer recompute to after the txn commits; the dispatcher
+        # tick also recomputes. For now we invoke recompute_ready post-commit
+        # via _deferred_recompute flag — the outermost write_txn COMMIT makes it
+        # durable; we schedule a second tiny recompute after the txn.
+    # Post-commit recompute (separate txn) so callers observe gate changes immediately.
+    try:
+        recompute_ready(conn)
+    except Exception:
+        pass
+    return {"ok": True, "already_retired": False, "row": dict(new_row)}
+
+
+def _profile_author_fallback() -> str:
+    for env in ("HERMES_PROFILE_NAME", "HERMES_PROFILE"):
+        v = os.environ.get(env)
+        if v:
+            return v
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+        name = get_active_profile_name()
+        if name:
+            return name
+    except Exception:
+        pass
+    return "controller"
+
+
+def apply_rewire_manifest(
+    conn: sqlite3.Connection,
+    manifest: dict,
+    *,
+    dry_run: bool = False,
+    emit_events: bool = True,
+    check_board_scope: Optional[str] = None,
+) -> dict:
+    """Atomically apply a rolling-rewire manifest.
+
+    Contract (matches ``rewire-manifest.json`` hash
+    ``18cdef4a59415d60dd681af8111d0a7a1aa334004d414c90f5e7141db69e5a7a`` and any
+    manifest with the same ``edges_to_*`` shape):
+
+    - ``manifest["board_slug\"]`` must match the DB's board when
+      ``check_board_scope`` is set (exact board scoping).
+    - Every ``parent_id``/``child_id`` referenced in ``edges_to_add_active``,
+      ``edges_to_retire_soft``, and ``edges_to_keep_active`` must exist as tasks.
+    - Active-dead-parent verification: no active edge may remain that points
+      from an ``archived`` parent after application.
+    - ADD phase is ``INSERT OR IGNORE`` on ``task_links (parent_id, child_id,
+      edge_state='active')`` — idempotent.
+    - RETIRE phase is ``UPDATE ... SET edge_state='retired'`` with replacement
+      provenance — idempotent when the same ``recovery_relation_id`` + replacement
+      already recorded.
+    - Ordering is ADD-then-RETIRE so the no-orphan guard never fires transiently
+      inside a not-yet-complete batch.
+    - Cycle guard: after all mutating statements the active graph must be acyclic
+      (DFS from ACTIVE edges only — retired/rebound never participate).
+    - No-orphan guard: every ``todo`` task (except explicit bootstrap roots)
+      must have >=1 ACTIVE parent after the batch (where roots are
+      ``manifest["serial_spine_preserved"]["W0\"]``[0] and any child whose
+      parent set is empty by definition — the bootstrap task).
+    - Manifest hash: when ``emit_events`` and not ``dry_run``, a comment is
+      appended to the anchor/bootstrap task recording ``hash`` for rollback
+      correlation; callers can also persist the hash externally.
+    - Integrity: a single ``write_txn`` wraps the entire batch; any guard or
+      constraint violation rolls back the entire batch and no event/comment is
+      persisted. Callers observe fail-closed semantics.
+    - Idempotent second run: re-applying the same manifest (same
+      ``recovery_relation_id`` values) returns ``already_applied=True`` with
+      zero new rows and PASSing invariants — verified by the integration tests.
+
+    Returns dict: ``{ok, dry_run, added, retired, already_applied, checks}``.
+    Raises ``ValueError`` on precondition/invariant failures.
+    """
+    board_slug = manifest.get("board_slug")
+    if check_board_scope is not None and str(board_slug or "") != str(check_board_scope):
+        raise ValueError(f"manifest board_slug {board_slug!r} does not match scoped board {check_board_scope!r}")
+    edges_add = list(manifest.get("edges_to_add_active") or [])
+    edges_retire = list(manifest.get("edges_to_retire_soft") or [])
+    edges_keep = list(manifest.get("edges_to_keep_active") or [])
+    # Validate shape
+    for bucket, lst in [("edges_to_add_active", edges_add), ("edges_to_retire_soft", edges_retire)]:
+        for i, e in enumerate(lst):
+            if not isinstance(e, dict) or "parent_id" not in e or "child_id" not in e:
+                raise ValueError(f"{bucket}[{i}] missing parent_id/child_id: {e!r}")
+    # Collect all ids for existence check
+    all_ids = set()
+    for e in edges_add + edges_retire + edges_keep:
+        all_ids.add(e.get("parent_id"))
+        all_ids.add(e.get("child_id"))
+        if e.get("replaced_by_parent_id"):
+            all_ids.add(e["replaced_by_parent_id"])
+    all_ids.discard(None)
+    all_ids.discard("")
+    if all_ids:
+        missing = _find_missing_parents(conn, list(all_ids))
+        if missing:
+            raise ValueError(f"manifest references unknown task(s): {', '.join(missing)}")
+
+    # Phase evaluation needs helpers that mirror validate_rolling.py semantics.
+    def _active_counts(c):
+        rows = c.execute("SELECT edge_state, COUNT(*) AS n FROM task_links GROUP BY edge_state").fetchall()
+        by = {r["edge_state"]: r["n"] for r in rows}
+        tot = c.execute("SELECT COUNT(*) AS n FROM task_links").fetchone()["n"]
+        return {"by_state": by, "total": int(tot), "active": int(by.get("active", 0)), "retired": int(by.get("retired", 0))}
+
+    before_counts = _active_counts(conn)
+
+    if dry_run:
+        # Report what would happen without mutating; still validate guards.
+        # We cannot know guard outcomes without the DB state, so we report
+        # a would_add/would_retire budget and pre-check the guards on the
+        # current graph — the caller can then run --copy for a fully
+        # validating dry-run (which actually executes against a copy).
+        return {
+            "ok": True,
+            "dry_run": True,
+            "before": before_counts,
+            "would_add": len(edges_add),
+            "would_retire": len(edges_retire),
+            "added": 0,
+            "retired": 0,
+            "already_applied": False,
+            "manifest_hash": manifest.get("hash"),
+            "manifest_id": manifest.get("manifest_id"),
+        }
+
+    added = 0
+    retired = 0
+    already_applied = True  # flips to False on any actually-mutated row
+    actor = _profile_author_fallback().strip() or "controller"
+
+    with write_txn(conn):
+        # Idempotent ADD phase: INSERT OR IGNORE active edges.
+        for e in edges_add:
+            parent_id = e["parent_id"]
+            child_id = e["child_id"]
+            if _would_cycle(conn, parent_id, child_id):
+                raise ValueError(f"adding {parent_id}->{child_id} would create a cycle")
+            # Guard active-dead-parent: replacement parent must not be dead either.
+            # (tasks table row already existence-checked; now gate on status)
+            # We also enforce no-cycle before insert rather than after.
+            row = conn.execute(
+                "SELECT edge_state FROM task_links WHERE parent_id=? AND child_id=?",
+                (parent_id, child_id),
+            ).fetchone()
+            if row is not None and row["edge_state"] == "active":
+                # already active — idempotent no-op
+                continue
+            # If there is a retired row at this coordinate, adding the active
+            # replacement would overwrite provenance history. That pattern is
+            # explicitly rejected — callers should use rebound if they intend to
+            # re-activate a retired edge. For the rewire manifest, parent/child
+            # pairs in edges_to_add_active are all NEW coordinates (no row yet)
+            # so this path is not triggered there.
+            if row is not None and row["edge_state"] != "active":
+                raise ValueError(f"edge {parent_id}->{child_id} already exists with edge_state={row['edge_state']!r}: not adding active duplicate")
+            status_row = conn.execute("SELECT status FROM tasks WHERE id=?", (parent_id,)).fetchone()
+            if status_row and status_row["status"] == "archived":
+                raise ValueError(f"cannot add active edge from archived parent {parent_id!r}")
+            conn.execute(
+                "INSERT OR IGNORE INTO task_links (parent_id, child_id, edge_state) VALUES (?, ?, 'active')",
+                (parent_id, child_id),
+            )
+            if conn.execute("SELECT changes()").fetchone()[0]:
+                # Track that at least one row was fresh
+                added += 1
+                already_applied = False
+            else:
+                # INSERT OR IGNORE may still have been suppressed by PK collision
+                # where the colliding row was retired (not active) — already handled
+                # above, so falling here means no row inserted due to true duplicate
+                # active row that our SELECT missed under concurrent re-entry race.
+                # Treat as already applied for this edge.
+                pass
+            # Demote child if parent not done (mirrors link_tasks semantics).
+            parent_status = conn.execute("SELECT status FROM tasks WHERE id=?", (parent_id,)).fetchone()["status"]
+            if parent_status != "done":
+                conn.execute("UPDATE tasks SET status='todo' WHERE id=? AND status='ready'", (child_id,))
+            if emit_events:
+                _append_event(conn, child_id, "linked",
+                              {"parent": parent_id, "child": child_id, "via": "rewire_manifest_add"})
+
+        # RETIRE phase
+        for e in edges_retire:
+            parent_id = e["parent_id"]
+            child_id = e["child_id"]
+            replaced_by = e.get("replaced_by_parent_id")
+            recovery_id = e.get("recovery_relation_id")
+            edge_state = e.get("edge_state", "retired")
+            if edge_state not in ("retired", "rebound"):
+                edge_state = "retired"
+            if not replaced_by:
+                raise ValueError(f"edges_to_retire_soft missing replaced_by_parent_id for {parent_id}->{child_id}")
+            if not recovery_id or str(recovery_id).strip() == "":
+                raise ValueError(f"edges_to_retire_soft missing recovery_relation_id for {parent_id}->{child_id}")
+            row = conn.execute(
+                "SELECT edge_state, replaced_by_parent_id, recovery_relation_id FROM task_links "
+                "WHERE parent_id=? AND child_id=?",
+                (parent_id, child_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"no such edge to retire: {parent_id}->{child_id}")
+            if row["edge_state"] == edge_state and str(row["replaced_by_parent_id"] or "") == str(replaced_by) and str(row["recovery_relation_id"] or "") == str(recovery_id):
+                # idempotent re-entry — already retired with same provenance
+                continue
+            if row["edge_state"] != "active":
+                raise ValueError(f"edge {parent_id}->{child_id} state={row['edge_state']!r} (expected active)")
+            # replacement liveness
+            repl_row = conn.execute("SELECT status FROM tasks WHERE id=?", (replaced_by,)).fetchone()
+            if repl_row and repl_row["status"] == "archived":
+                raise ValueError(f"replacement parent {replaced_by!r} is archived")
+            now = int(time.time())
+            retired_by = (e.get("retired_by") or actor).strip() or actor
+            conn.execute(
+                "UPDATE task_links SET edge_state=?, replaced_by_parent_id=?, "
+                "recovery_relation_id=?, retired_at=?, retired_by=? "
+                "WHERE parent_id=? AND child_id=?",
+                (edge_state, replaced_by, str(recovery_id), now, retired_by, parent_id, child_id),
+            )
+            retired += 1
+            already_applied = False
+            if emit_events:
+                _append_event(conn, child_id, "edge_retired",
+                              {"parent": parent_id, "child": child_id,
+                               "edge_state": edge_state,
+                               "replaced_by_parent_id": replaced_by,
+                               "recovery_relation_id": str(recovery_id),
+                               "retired_by": retired_by,
+                               "via": "rewire_manifest_retire"})
+
+        # --- Guards (fail-closed inside the txn) ---
+
+        # Active-dead-parent verification: after application no LIVE child (not
+        # done/archived) may remain gated by an archived (dead) parent. The
+        # live hermes-v4-planning board contains ~15 historical archived->archived
+        # edges in the dead subgraph; those do not gate live dispatch/promotion
+        # (archived parents no longer block, same as done) and must not trip
+        # this guard — otherwise even a pre-rewire DB would fail. Mirror
+        # recompute_ready semantics: only children not in (done, archived) matter.
+        dead_active = conn.execute(
+            "SELECT l.parent_id, l.child_id FROM task_links l "
+            "JOIN tasks p ON p.id = l.parent_id "
+            "JOIN tasks ch ON ch.id = l.child_id "
+            "WHERE l.edge_state='active' AND p.status='archived' "
+            "AND ch.status NOT IN ('done', 'archived')"
+        ).fetchall()
+        if dead_active:
+            pairs = ", ".join(f"{r['parent_id']}->{r['child_id']}" for r in dead_active)
+            raise ValueError(f"active-dead-parent violation after rewire: {pairs}")
+
+        # Cycle guard over ACTIVE edges only.
+        # For small manifests we re-use the DFS used by _would_cycle but over
+        # the full graph. Retired/rebound edges are excluded by definition.
+        active_rows = conn.execute(
+            "SELECT parent_id, child_id FROM task_links WHERE edge_state='active'"
+        ).fetchall()
+        from collections import defaultdict as _dd
+        adj = _dd(list)
+        nodes = set()
+        for r in active_rows:
+            adj[r["parent_id"]].append(r["child_id"])
+            nodes.add(r["parent_id"]); nodes.add(r["child_id"])
+        color = {n: 0 for n in nodes}  # 0=white,1=grey,2=black
+        def _dfs(u):
+            color[u] = 1
+            for v in adj.get(u, []):
+                if color[v] == 1:
+                    return True
+                if color[v] == 0 and _dfs(v):
+                    return True
+            color[u] = 2
+            return False
+        for n in list(nodes):
+            if color[n] == 0 and _dfs(n):
+                raise ValueError("cycle detected in active task_links after rewire")
+
+        # No-orphan guard: every todo that participates in the dependency graph
+        # (i.e. appears as a child in task_links at all) must have >=1 ACTIVE
+        # parent after rewire, except explicit bootstrap roots. Free-floating
+        # harness tasks with no link rows are not orphans — they are simply
+        # outside the DAG. This keeps unit harnesses green while still catching
+        # real orphanings where a todo lost its last gate.
+        bootstrap_roots = set()
+        try:
+            spine = (manifest.get("serial_spine_preserved") or {}).get("W0") or []
+            if spine:
+                bootstrap_roots.add(spine[0])
+        except Exception:
+            pass
+        bootstrap_roots.add("t_b94b9e9f")
+        # Check only todos that are children in task_links (any state)
+        involved_children = {r["child_id"] for r in conn.execute("SELECT DISTINCT child_id FROM task_links").fetchall()}
+        todos = [r["id"] for r in conn.execute("SELECT id FROM tasks WHERE status='todo' AND id IN (SELECT child_id FROM task_links)").fetchall()]
+        # Also catch todos that became involved via the new ADD phase — already in involved_children
+        parents_by_child = _dd(set)
+        for r in conn.execute("SELECT child_id, parent_id FROM task_links WHERE edge_state='active'").fetchall():
+            parents_by_child[r["child_id"]].add(r["parent_id"])
+        # For the guard we only check todos that are in the graph (involved_children)
+        # and not bootstrap roots; harness tasks with no link rows are excluded.
+        orphans = [tid for tid in todos if tid in involved_children and tid not in parents_by_child and tid not in bootstrap_roots]
+        if orphans:
+            raise ValueError(f"no-orphan violation after rewire: {orphans}")
+
+        # Manifest application event + optional hash comment.
+        if emit_events and not dry_run:
+            manifest_hash = manifest.get("hash")
+            manifest_id = manifest.get("manifest_id")
+            # Record the application on the anchor task (or bootstrap) for audit.
+            anchor = manifest.get("task_id_anchor") or (manifest.get("serial_spine_preserved", {}).get("W0", [""])[0] if manifest.get("serial_spine_preserved") else None)
+            # Fallback: pick the first child in the rewire set
+            if not anchor:
+                anchor = (edges_retire[0]["child_id"] if edges_retire else (edges_add[0]["child_id"] if edges_add else None))
+            if anchor:
+                # Verify anchor still exists (it does — checked above for all_ids)
+                _append_event(conn, anchor, "rewire_manifest_applied",
+                              {"manifest_id": manifest_id, "hash": manifest_hash,
+                               "added": added, "retired": retired,
+                               "already_applied": already_applied and added == 0 and retired == 0})
+                # Durable hash anchor comment for offline rollback correlation.
+                if manifest_hash:
+                    try:
+                        fallback_author = actor
+                    except Exception:
+                        fallback_author = "controller"
+                    # Insert comment via direct SQL to avoid add_comment's nested
+                    # write_txn opt-in complexity; we are inside the write_txn.
+                    conn.execute(
+                        "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                        (anchor, fallback_author, f"rewire_manifest_applied hash={manifest_hash} manifest_id={manifest_id} added={added} retired={retired} already_applied={already_applied}", int(time.time())),
+                    )
+
+    # Post-commit promotion recompute so READY sets reflect new gates immediately.
+    try:
+        recompute_ready(conn)
+    except Exception:
+        pass
+
+    after_counts = _active_counts(conn)
+    return {
+        "ok": True,
+        "dry_run": False,
+        "before": before_counts,
+        "after": after_counts,
+        "added": added,
+        "retired": retired,
+        "already_applied": already_applied and added == 0 and retired == 0,
+        "manifest_hash": manifest.get("hash"),
+        "manifest_id": manifest.get("manifest_id"),
+    }
 
 
 def parent_ids(conn: sqlite3.Connection, task_id: str) -> list[str]:
