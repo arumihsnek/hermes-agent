@@ -670,9 +670,45 @@ def _pins_dir(root: Path) -> Path:
     return Path(root).resolve() / ".pins"
 
 
+def _pin_ledger_path(root: Path, sid: str) -> Path:
+    return _pins_dir(Path(root)) / f"{sid}.jsonl"
+
+
+def _append_ledger_event(path: Path, event: dict[str, Any]) -> None:
+    """Atomically append one event line to a ledger file.
+
+    Append-only invariant: the tmp file is written from the FULL existing
+    content plus exactly one new line, then atomically renamed over the
+    target. A crash mid-write leaves either the old file or the new
+    complete file — never a truncated or duplicated ledger.
+    """
+    try:
+        existing = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        existing = ""
+    if existing and not existing.endswith("\n"):
+        existing += "\n"
+    line = json.dumps(event, sort_keys=True) + "\n"
+    tmp = path.with_suffix(".jsonl.partial")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(existing + line)
+        fh.flush()
+        import os as _os
+        _os.fsync(fh.fileno())
+    tmp.replace(path)
+
+
 def pin_snapshot(root: Path, snapshot_id: str, *, reason: str, owner: str, reference: str,
                  created_at: Optional[int] = None, expires_at: Optional[int] = None,
                  manifest_hash: Optional[str] = None) -> Path:
+    """Append a PIN event to the durable append-only pin ledger.
+
+    Blocker B8 (review1086 finding 8): pins are no longer a mutable
+    per-snapshot JSON blob that a later write can silently overwrite or
+    rewrite. Every state change — pin and retirement alike — is an appended,
+    never-mutated ledger line. History is preserved across multiple
+    pin/retire cycles for the same snapshot id.
+    """
     sid = _safe_snapshot_id(snapshot_id)
     base = Path(root).resolve()
     target = (base / sid).resolve()
@@ -682,53 +718,113 @@ def pin_snapshot(root: Path, snapshot_id: str, *, reason: str, owner: str, refer
         raise SnapshotPinError("pin reason, owner, and reference are required")
     pins = _pins_dir(base)
     pins.mkdir(parents=True, exist_ok=True)
-    path = pins / f"{sid}.json"
-    payload = {
-        "snapshot_id": sid, "reason": reason, "owner": owner, "reference": reference,
+    path = _pin_ledger_path(base, sid)
+    event = {
+        "event": "PIN",
+        "snapshot_id": sid,
+        "reason": reason,
+        "owner": owner,
+        "reference": reference,
         "created_at": int(time.time()) if created_at is None else int(created_at),
-        "expires_at": expires_at, "manifest_hash": manifest_hash, "retired_at": None,
+        "expires_at": expires_at,
+        "manifest_hash": manifest_hash,
+        "seq": 0,
     }
-    tmp = path.with_suffix(".json.partial")
-    tmp.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    # seq = current event count; the append helper rewrites tmp from the full
+    # existing ledger plus one line, so history can never be truncated.
+    try:
+        existing = path.read_text(encoding="utf-8").splitlines()
+        event["seq"] = len([ln for ln in existing if ln.strip()])
+    except FileNotFoundError:
+        pass
+    _append_ledger_event(path, event)
     return path
+
+
+def _read_pin_events(root: Path, sid: str) -> Optional[list[dict[str, Any]]]:
+    """Read one snapshot's ledger; None means malformed/tampered state."""
+    path = _pin_ledger_path(Path(root), sid)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError):
+        return None
+    events: list[dict[str, Any]] = []
+    for lineno, ln in enumerate(raw.splitlines()):
+        if not ln.strip():
+            continue
+        try:
+            data = json.loads(ln)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        if data.get("snapshot_id") != sid:
+            return None  # tampered/misfiled ledger line
+        if data.get("event") not in ("PIN", "RETIRE"):
+            return None
+        expected_seq = len(events)
+        try:
+            if int(data.get("seq")) != expected_seq:
+                return None  # gap/reorder/duplication => tampered ledger
+        except (TypeError, ValueError):
+            return None
+        events.append(data)
+    return events
 
 
 def pinned_snapshot_ids(root: Path) -> Optional[set[str]]:
     """Return active pins; None means malformed pin state and prune must stop."""
-    pins = _pins_dir(Path(root))
+    root = Path(root)
+    pins = _pins_dir(root)
     if not pins.exists():
         return set()
     active: set[str] = set()
     now = int(time.time())
     try:
-        for path in pins.glob("*.json"):
-            data = json.loads(path.read_text(encoding="utf-8"))
-            sid = _safe_snapshot_id(data.get("snapshot_id"))
-            if data.get("retired_at") is not None:
+        for path in sorted(pins.glob("*.jsonl")):
+            sid = path.name[: -len(".jsonl")]
+            _safe_snapshot_id(sid)
+            events = _read_pin_events(root, sid)
+            if events is None:
+                return None
+            if not events:
                 continue
-            expiry = data.get("expires_at")
+            latest = events[-1]
+            if latest["event"] != "PIN":
+                continue  # explicitly retired
+            expiry = latest.get("expires_at")
             if expiry is not None and int(expiry) <= now:
                 continue
-            if not data.get("reason") or not data.get("owner") or not data.get("reference"):
+            if not latest.get("reason") or not latest.get("owner") or not latest.get("reference"):
                 return None
             active.add(sid)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+    except (OSError, ValueError, TypeError):
         return None
     return active
 
 
 def retire_snapshot_pin(root: Path, snapshot_id: str, *, reason: str) -> None:
+    """Append a RETIRE event; prior PIN history is never rewritten."""
     sid = _safe_snapshot_id(snapshot_id)
-    path = _pins_dir(Path(root)) / f"{sid}.json"
-    if not path.exists():
+    root = Path(root)
+    path = _pin_ledger_path(root, sid)
+    events = _read_pin_events(root, sid)
+    if events is None:
+        raise SnapshotPinError("malformed snapshot pin ledger")
+    if not events:
         raise SnapshotPinError("snapshot pin not found")
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
-        raise SnapshotPinError("malformed snapshot pin") from exc
-    data["retired_at"] = int(time.time())
-    data["retirement_reason"] = reason
-    tmp = path.with_suffix(".json.partial")
-    tmp.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    latest = events[-1]
+    if latest["event"] == "RETIRE":
+        raise SnapshotPinError("snapshot pin already retired")
+    if not reason or not str(reason).strip():
+        raise SnapshotPinError("retirement reason is required")
+    event = {
+        "event": "RETIRE",
+        "snapshot_id": sid,
+        "reason": str(reason).strip(),
+        "retired_at": int(time.time()),
+        "seq": len(events),
+    }
+    _append_ledger_event(path, event)

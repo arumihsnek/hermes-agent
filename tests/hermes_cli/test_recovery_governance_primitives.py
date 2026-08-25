@@ -299,8 +299,34 @@ def test_snapshot_pin_is_append_only_and_safe(tmp_path):
     assert pinned_snapshot_ids(root) == set()
     with pytest.raises(SnapshotPinError):
         pin_snapshot(root, "../escape", reason="bad", owner="x", reference="y")
-    (root / ".pins").mkdir(exist_ok=True)
-    (root / ".pins" / "broken.json").write_text("not-json")
+    # Re-pin after retirement appends a NEW event; the ledger keeps history
+    # and the pin becomes active again without rewriting prior lines.
+    ledger = root / ".pins" / "old.jsonl"
+    retired_lines = len(ledger.read_text().strip().splitlines())
+    pin_snapshot(root, "old", reason="re-pinned", owner="recovery", reference="gate-2")
+    lines = ledger.read_text().strip().splitlines()
+    assert len(lines) == retired_lines + 1
+    assert pinned_snapshot_ids(root) == {"old"}
+    import json as _json
+    events = [_json.loads(ln) for ln in lines]
+    assert [e["event"] for e in events] == ["PIN", "RETIRE", "PIN"]
+    # Retirement is explicit and separately recorded: retiring the re-pinned
+    # pin succeeds (it is active), but a THIRD event cannot retire an already
+    # retired tip.
+    retire_snapshot_pin(root, "old", reason="retired again")
+    with pytest.raises(SnapshotPinError):
+        retire_snapshot_pin(root, "old", reason="double retire")
+    lines = ledger.read_text().strip().splitlines()
+    events = [_json.loads(ln) for ln in lines]
+    assert [e["event"] for e in events] == ["PIN", "RETIRE", "PIN", "RETIRE"]
+    assert pinned_snapshot_ids(root) == set()
+    # Tampering with a ledger line (seq gap) fails closed.
+    tampered = [_json.loads(ln) for ln in lines]
+    del tampered[1]
+    ledger.write_text("".join(_json.dumps(e, sort_keys=True) + "\n" for e in tampered))
+    assert pinned_snapshot_ids(root) is None
+    # A malformed foreign ledger file also stops the world (prune must not run).
+    (root / ".pins" / "broken.jsonl").write_text("not-json")
     assert pinned_snapshot_ids(root) is None
 
 
