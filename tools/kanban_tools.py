@@ -772,6 +772,14 @@ def _handle_complete(args: dict, **kw) -> str:
                     created_cards=created_cards,
                     expected_run_id=_worker_run_id(tid),
                 )
+            except kb.FloorGuardWouldCollapseError as fg_err:
+                return tool_error(
+                    f"kanban_complete refused by Human Gate floor guard: {fg_err}. "
+                    "Create a safe READY/RUNNING successor (read-only/review/test/"
+                    "hygiene) and include its id in created_cards, or keep this "
+                    "conductor RUNNING with a heartbeat until the Human Gate is "
+                    "answered. Your task is still in-flight (no state change)."
+                )
             except kb.ArtifactPreservationError as artifact_err:
                 return tool_error(
                     f"kanban_complete could not preserve the declared artifacts: "
@@ -871,6 +879,18 @@ def _handle_block(args: dict, **kw) -> str:
                 kind=kind,
                 expected_run_id=_worker_run_id(tid),
             )
+        except kb.FloorGuardWouldCollapseError as fg_err:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return tool_error(
+                f"kanban_block refused by Human Gate floor guard: {fg_err}. "
+                "Create a safe READY/RUNNING successor and ensure it is ready, "
+                "or keep this conductor RUNNING with a heartbeat until the "
+                "Human Gate is answered. Your task is still in-flight (no state change)."
+            )
+        try:
             if not ok:
                 return tool_error(
                     f"could not block {tid} (unknown id or not in "

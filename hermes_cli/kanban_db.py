@@ -5931,6 +5931,16 @@ class HallucinatedCardsError(ValueError):
         )
 
 
+class FloorGuardWouldCollapseError(ValueError):
+    """Raised when a conductor would collapse board to 0 RUNNING/0 READY.
+
+    The Human Gate floor guard (DOGFOOD-P0: G7-G10) refuses the transition so
+    the conductor keeps its slot alive and creates a safe successor instead.
+    ``reason`` is the actionable diagnostic carried on the tool_error and on
+    the ``floor_guard_triggered`` event.
+    """
+
+
 class ArtifactPreservationError(RuntimeError):
     """Raised when a declared scratch deliverable cannot be preserved."""
 
@@ -5979,6 +5989,20 @@ def complete_task(
     and never blocks.
     """
     now = int(time.time())
+    # Human Gate floor guard (DOGFOOD-P0 G7-G10): a conductor must keep board
+    # live. Fail-closed BEFORE hallucinations so collapsing a live board is
+    # auditable as floor_guard_triggered even when the successor proof would
+    # also be a hallucination. Canonical check — not worker self-report.
+    try:
+        ok_fc, reason_fc = check_conductor_floor_guard(
+            conn, task_id, created_cards=list(created_cards) if created_cards else None,
+        )
+    except Exception:
+        ok_fc, reason_fc = True, ""
+    if not ok_fc:
+        _emit_floor_guard_event(conn, task_id, kind="complete", reason=reason_fc)
+        raise FloorGuardWouldCollapseError(reason_fc)
+
     # Fail before validating cards or staging artifacts; re-check inside the
     # final write transaction below to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
@@ -6868,6 +6892,18 @@ def block_task(
         raise ValueError(
             f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None"
         )
+    # Human Gate floor guard (DOGFOOD-P0 G7-G10): conductor needs_input/capability
+    # (and inherits dependency gating). Fail-closed when yielding would collapse
+    # board to 0 RUNNING/0 READY while unresolved work remains. Gate cards are
+    # unaffected (assignee != conductor), so fail-closed human gate is preserved.
+    # Check BEFORE the write txn so no state is mutated on refusal.
+    try:
+        ok_fg, reason_fg = check_conductor_floor_guard(conn, task_id)
+    except Exception:
+        ok_fg, reason_fg = True, ""
+    if not ok_fg and kind in (None, "needs_input", "capability", "transient"):
+        _emit_floor_guard_event(conn, task_id, kind="block:" + (kind or "none"), reason=reason_fg)
+        raise FloorGuardWouldCollapseError(reason_fg)
     recurrences = 0
     with write_txn(conn):
         cur_row = conn.execute(
@@ -8802,6 +8838,11 @@ class DispatchResult:
     spawned. ``None`` when memory was fine/unknown and the guard imposed
     no restriction. Reclaim/promotion bookkeeping still ran either way;
     deferred tasks stay queued for the next tick."""
+    floor_guard_deferred: list[str] = field(default_factory=list)
+    """Task ids whose block/complete was refused by the Human Gate floor
+    guard — the conductor would have collapsed board to 0 RUNNING/0 READY
+    while unresolved work remained and no successor was READY/RUNNING.
+    Emitted as floor_guard_triggered events."""
 
 
 # Bounded registry of recently-reaped worker child exits, populated by the
@@ -10331,7 +10372,168 @@ def review_dispatch_enabled() -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Human Gate floor guard (DOGFOOD-P0: G7-G10 0/0 collapse)
+#
+# Distinguishes intentional side-effect gate blocking (gate card itself in
+# blocked/needs_input — correct, fail-closed) from global-board idleness
+# (RUNNING=0 && READY=0 while unresolved work remains — scheduling failure).
+#
+# Only the conductor (kanban-coordinator) owns succession: it must keep at
+# least one safe successor READY/RUNNING before it may itself enter blocked
+# or done. Other assignees and the gate itself are never refused — the guard
+# is narrowly scoped to the exact recurrence class (DF-004/DF-005).
+#
+# All checks are canonical: live SELECT counts, not worker self-report
+# (see HP-G3 t_fe9235bd/t_7285957f stale>live incident, DF-007).
+# ---------------------------------------------------------------------------
+
+# Conductor roles that must conserve board liveness. Minimal closed set so
+# the guard cannot silently block unrelated lanes. Expand only with an ADR.
+_FLOOR_GUARD_CONDUCTOR_ASSIGNEES = frozenset({"kanban-coordinator"})
+
+# Statuses that count as "unresolved work" for the idle test. Excludes
+# terminal/closed states. Review is included because it is dispatchable work.
+_FLOOR_GUARD_UNRESOLVED_STATUSES = frozenset(
+    {"todo", "scheduled", "ready", "running", "blocked", "review", "triage"}
+)
+
+def _board_runnable_counts(conn: sqlite3.Connection) -> tuple[int, int]:
+    """Return (running_count, ready_count) from canonical DB."""
+    try:
+        running = int(conn.execute("SELECT COUNT(*) FROM tasks WHERE status='running'").fetchone()[0])
+    except Exception:
+        running = 0
+    try:
+        ready = int(conn.execute("SELECT COUNT(*) FROM tasks WHERE status='ready'").fetchone()[0])
+    except Exception:
+        ready = 0
+    return running, ready
+
+def _has_unresolved_work(conn: sqlite3.Connection, exclude_task_id: str | None = None) -> bool:
+    """True iff any task remains in an unresolved status (global board)."""
+    try:
+        if exclude_task_id:
+            row = conn.execute(
+                "SELECT 1 FROM tasks WHERE id != ? AND status IN ({seq}) LIMIT 1".format(
+                    seq=",".join("?" * len(_FLOOR_GUARD_UNRESOLVED_STATUSES))
+                ),
+                (exclude_task_id, *_FLOOR_GUARD_UNRESOLVED_STATUSES),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT 1 FROM tasks WHERE status IN ({seq}) LIMIT 1".format(
+                    seq=",".join("?" * len(_FLOOR_GUARD_UNRESOLVED_STATUSES))
+                ),
+                tuple(_FLOOR_GUARD_UNRESOLVED_STATUSES),
+            ).fetchone()
+        return row is not None
+    except Exception:
+        # Fail open: if we cannot read, assume unresolved exists so we do
+        # not silently permit a collapse on a broken read.
+        return True
+
+def _would_collapse_to_idle(conn: sqlite3.Connection, transitioning_task_id: str) -> bool:
+    """True iff transitioning task leaving runnable set would leave 0 RUNNING+0 READY with unresolved work."""
+    try:
+        cur = conn.execute("SELECT status FROM tasks WHERE id = ?", (transitioning_task_id,)).fetchone()
+        if cur is None:
+            return False
+        status = cur["status"] if isinstance(cur, sqlite3.Row) else cur[0]
+        is_runnable = status in ("running", "ready")
+        running, ready = _board_runnable_counts(conn)
+        if is_runnable:
+            if status == "running":
+                running = max(0, running - 1)
+            else:
+                ready = max(0, ready - 1)
+        idle = (running + ready) == 0
+        if not idle:
+            return False
+        return _has_unresolved_work(conn, exclude_task_id=transitioning_task_id)
+    except Exception:
+        return False
+
+def _conductor_needs_successor(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True iff task is a conductor that must provide a successor before yielding."""
+    try:
+        row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            return False
+        assignee = row["assignee"] if isinstance(row, sqlite3.Row) else row[0]
+        if assignee is None:
+            return False
+        # Normalize like create_task does
+        assignee = str(assignee).strip().lower()
+        return assignee in _FLOOR_GUARD_CONDUCTOR_ASSIGNEES
+    except Exception:
+        return False
+
+def check_conductor_floor_guard(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    created_cards: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Check if a conductor may transition without collapsing board.
+
+    Returns (ok, reason). ok=True means the transition may proceed.
+    ok=False means it would collapse board to idle with unresolved work and
+    no successor READY/RUNNING exists.
+
+    Callers should re-check canonical state after creating successors rather
+    than trusting created_cards self-report alone when the gate matters.
+    """
+    if not _conductor_needs_successor(conn, task_id):
+        return True, ""
+    if not _would_collapse_to_idle(conn, task_id):
+        return True, ""
+    # Would collapse and no other runnable remains. Accept only if a successor
+    # is already canonically READY/RUNNING. created_cards is advisory — must
+    # also be visible in canonical counts after creation (re-read).
+    # Prefer canonical check over self-report: require at least one other
+    # runnable in the DB after accounting for this task leaving. If would_collapse
+    # is True, by definition none exists, so check created_cards canonically.
+    if created_cards:
+        for cid in created_cards:
+            try:
+                r = conn.execute("SELECT status FROM tasks WHERE id = ?", (cid,)).fetchone()
+                if r is not None:
+                    st = r["status"] if isinstance(r, sqlite3.Row) else r[0]
+                    if st in ("ready", "running"):
+                        return True, ""
+            except Exception:
+                continue
+    return False, (
+        "floor guard: conductor would collapse board to 0 RUNNING/0 READY while "
+        "unresolved work remains. Create a safe successor (read-only/review/test/"
+        "hygiene/preflight) and ensure it is READY/RUNNING (or list it in "
+        "created_cards), or keep this conductor RUNNING with a heartbeat until "
+        "a Human Gate is answered. Gate card itself remains blocked — this guard "
+        "applies to the conductor, not the gate."
+    )
+
+def _emit_floor_guard_event(
+    conn: sqlite3.Connection,
+    task_id: str,
+    kind: str,
+    reason: str,
+) -> None:
+    """Emit floor_guard_triggered event (best-effort, never breaks caller)."""
+    try:
+        run_id = _current_run_id(conn, task_id)
+        with write_txn(conn):
+            _append_event(
+                conn, task_id, "floor_guard_triggered",
+                {"kind": kind, "reason": reason},
+                run_id=run_id,
+            )
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
 # Memory-aware dispatch guard (OOF-30 / OOF-77)
+# ---------------------------------------------------------------------------
 #
 # Two production incidents ("larrikin-lollies", "synclare-task-manager")
 # followed the same shape: no ``kanban.max_in_progress`` configured, a busy
