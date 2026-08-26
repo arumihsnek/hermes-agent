@@ -174,6 +174,28 @@ def test_edit_task_fields_rejects_running_claimed_task(kanban_home):
         RuntimeError, match="cannot edit.*currently running"
     ):
         kb.edit_task_fields(conn, tid, title="new", author="editor")
+    # every editable field is equally guarded on a claimed running task
+    # (fail-closed: priority-only edits must not slip past the guard)
+    with kb.connect() as conn, pytest.raises(
+        RuntimeError, match="cannot edit.*currently running"
+    ):
+        kb.edit_task_fields(conn, tid, body="new body", author="editor")
+    with kb.connect() as conn, pytest.raises(
+        RuntimeError, match="cannot edit.*currently running"
+    ):
+        kb.edit_task_fields(conn, tid, priority=99, author="editor")
+    # an idempotent replay of unchanged values on the running task is allowed
+    with kb.connect() as conn:
+        task = kb.get_task(conn, tid)
+        ok = kb.edit_task_fields(
+            conn,
+            tid,
+            title=task.title,
+            body=task.body,
+            priority=int(task.priority or 0),
+            author="editor",
+        )
+    assert ok is False
     # after reclaim, editing should work (status -> ready)
     with kb.connect() as conn:
         kb.reclaim_task(conn, tid, reason="done")

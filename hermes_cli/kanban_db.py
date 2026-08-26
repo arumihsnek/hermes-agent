@@ -7914,8 +7914,10 @@ def edit_task_fields(
     - at least one field must be provided;
     - blank titles are rejected; field lengths are bounded;
     - archived tasks are immutable here;
-    - tasks with an active claim lock that are running are rejected — edit a
-      claimed worker's spec mid-flight is exactly the race this refuses.
+    - tasks with an active claim lock that are running are rejected when any
+      provided field (title/body/priority) would change — editing a claimed
+      worker's spec mid-flight is exactly the race this refuses; idempotent
+      replays of unchanged values are still allowed.
     ``author``, when given, records a provenance comment summarizing which
     fields changed. An ``edited_fields`` event is appended for audit.
     """
@@ -7930,7 +7932,24 @@ def edit_task_fields(
     if priority is not None and not isinstance(priority, int):
         raise ValueError("priority must be an integer")
     actor = (author or _profile_author_fallback()).strip() or "controller"
-    changed_fields: list[str] = []
+
+    # One change-detection computation shared by the running-claim guard and
+    # the UPDATE below, so the guard always covers exactly the fields a write
+    # would apply. A previous draft guarded only title/body here while the
+    # UPDATE also applied priority — that drift is exactly what review
+    # finding B1 flagged.
+    def _would_change(existing: sqlite3.Row) -> list[tuple[str, Any]]:
+        changed: list[tuple[str, Any]] = []
+        if title is not None:
+            stripped = title.strip()
+            if stripped != (existing["title"] or ""):
+                changed.append(("title", stripped))
+        if body is not None and body != (existing["body"] or ""):
+            changed.append(("body", body))
+        if priority is not None and int(priority) != int(existing["priority"] or 0):
+            changed.append(("priority", int(priority)))
+        return changed
+
     with write_txn(conn):
         existing = conn.execute(
             "SELECT status, claim_lock, title, body, priority FROM tasks WHERE id = ?",
@@ -7942,33 +7961,19 @@ def edit_task_fields(
             return False
         if existing["status"] == "archived":
             raise RuntimeError(f"cannot edit archived task {task_id}")
+        changes = _would_change(existing)
         if (
             existing["claim_lock"] is not None
             and existing["status"] == "running"
-            and any(
-                value is not None and value != existing[name]
-                for name, value in (("title", title), ("body", body), ("priority", priority))
-                if name in ("title", "body")
-            )
+            and changes
         ):
             raise RuntimeError(
                 f"cannot edit {task_id}: currently running (claimed). "
                 "Reclaim or wait for the run to finish first."
             )
-        sets: list[str] = []
-        params: list[Any] = []
-        if title is not None and title.strip() != (existing["title"] or ""):
-            sets.append("title = ?")
-            params.append(title.strip())
-            changed_fields.append("title")
-        if body is not None and body != (existing["body"] or ""):
-            sets.append("body = ?")
-            params.append(body)
-            changed_fields.append("body")
-        if priority is not None and int(priority) != int(existing["priority"] or 0):
-            sets.append("priority = ?")
-            params.append(int(priority))
-            changed_fields.append("priority")
+        sets = [f"{name} = ?" for name, _ in changes]
+        params = [value for _, value in changes]
+        changed_fields = [name for name, _ in changes]
         if not sets:
             # Idempotent replay: nothing would change, persist nothing.
             return False
