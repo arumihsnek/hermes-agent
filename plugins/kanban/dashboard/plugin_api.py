@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -45,12 +46,13 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect, status as http_status
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status as http_status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from hermes_cli import kanban_db
 from hermes_cli import kanban_diagnostics as kd
+from hermes_cli.human_principal import verified_human_principal
 
 log = logging.getLogger(__name__)
 
@@ -1238,7 +1240,8 @@ class CommentBody(BaseModel):
 
 
 @router.post("/tasks/{task_id}/comments")
-def add_comment(task_id: str, payload: CommentBody, board: Optional[str] = Query(None)):
+def add_comment(task_id: str, payload: CommentBody, request: Request,
+                board: Optional[str] = Query(None)):
     if not payload.body.strip():
         raise HTTPException(status_code=400, detail="body is required")
     board = _resolve_board(board)
@@ -1246,10 +1249,17 @@ def add_comment(task_id: str, payload: CommentBody, board: Optional[str] = Query
     try:
         if kanban_db.get_task(conn, task_id) is None:
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")
-        kanban_db.add_comment(
-            conn, task_id, author=payload.author or "dashboard", body=payload.body,
+        # The body author is never trusted.  Only an authenticated middleware
+        # binding can upgrade this request from the technical dashboard author.
+        provenance = getattr(request.state, "human_principal_binding", None)
+        session_id = getattr(request.state, "human_session_id", "")
+        secret = os.environ.get("HERMES_HUMAN_BINDING_SECRET", "").encode()
+        principal = verified_human_principal(
+            provenance=provenance, session_id=session_id, secret=secret,
         )
-        return {"ok": True}
+        author = principal or "dashboard"
+        kanban_db.add_comment(conn, task_id, author=author, body=payload.body)
+        return {"ok": True, "author": author}
     finally:
         conn.close()
 
