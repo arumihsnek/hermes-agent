@@ -1,0 +1,24 @@
+{
+  "task_id": "t_4b22e13b",
+  "commit": "8378bc9780",
+  "files": [
+    "hermes_cli/human_principal.py",
+    "plugins/kanban/dashboard/plugin_api.py",
+    "tests/hermes_cli/test_human_principal.py",
+    "docs/human-gate-principal-bridge.md"
+  ],
+  "tests": {
+    "targeted": "pytest -q tests/hermes_cli/test_human_principal.py",
+    "targeted_result": "6 passed in 1.24s",
+    "syntax": "python -m compileall -q hermes_cli/human_principal.py plugins/kanban/dashboard/plugin_api.py",
+    "full_suite": "blocked during collection by pre-existing missing optional dependencies (acp, openai, psutil) and Teams requirements"
+  },
+  "security": {
+    "technical_authors_rejected": true,
+    "session_bound_hmac": true,
+    "expiry_nonce_signature_checked": true,
+    "retroactive_gate_mutation": false,
+    "oauth_or_runtime_activation": false
+  },
+  "known_limit": "The authenticated middleware issuer must attach human_principal_binding and human_session_id; absent provenance remains dashboard/technical and fail-closed."
+}
