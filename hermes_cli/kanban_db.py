@@ -1499,6 +1499,26 @@ CREATE TABLE IF NOT EXISTS task_comments (
     created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS human_gate_bindings (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    comment_id    INTEGER NOT NULL UNIQUE,
+    task_id       TEXT NOT NULL,
+    board         TEXT NOT NULL,
+    principal     TEXT NOT NULL,
+    session_id    TEXT NOT NULL,
+    nonce         TEXT NOT NULL,
+    candidate_sha TEXT NOT NULL,
+    manifest_sha  TEXT NOT NULL,
+    wheel_sha     TEXT NOT NULL,
+    package       TEXT NOT NULL,
+    issued_at     INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL,
+    signature     TEXT NOT NULL,
+    consumed_at   INTEGER,
+    receipt_id    TEXT,
+    created_at    INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS task_events (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id    TEXT NOT NULL,
@@ -1581,6 +1601,8 @@ CREATE INDEX IF NOT EXISTS idx_links_parent          ON task_links(parent_id);
 CREATE INDEX IF NOT EXISTS idx_links_child_state     ON task_links(child_id, edge_state);
 CREATE INDEX IF NOT EXISTS idx_links_parent_state    ON task_links(parent_id, edge_state);
 CREATE INDEX IF NOT EXISTS idx_comments_task         ON task_comments(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_human_gate_task       ON human_gate_bindings(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_human_gate_consumed    ON human_gate_bindings(task_id, consumed_at, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_task           ON task_events(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
@@ -4558,7 +4580,8 @@ def parent_results(conn: sqlite3.Connection, task_id: str) -> list[tuple[str, Op
 # ---------------------------------------------------------------------------
 
 def add_comment(
-    conn: sqlite3.Connection, task_id: str, author: str, body: str
+    conn: sqlite3.Connection, task_id: str, author: str, body: str,
+    *, human_binding=None, human_gate=None,
 ) -> int:
     if not body or not body.strip():
         raise ValueError("comment body is required")
@@ -4577,8 +4600,62 @@ def add_comment(
             "VALUES (?, ?, ?, ?)",
             (task_id, author.strip(), body.strip(), now),
         )
+        comment_id = int(cur.lastrowid or 0)
         _append_event(conn, task_id, "commented", {"author": author, "len": len(body)})
-        return int(cur.lastrowid or 0)
+        if human_binding is not None or human_gate is not None:
+            if human_binding is None or human_gate is None:
+                raise ValueError("human binding and gate must be supplied together")
+            if author.strip() != "user" or getattr(human_binding, "principal", "") != "user":
+                raise ValueError("human gate bindings require principal user")
+            gate_fields = (
+                "task_id", "board", "nonce", "candidate_sha", "manifest_sha",
+                "wheel_sha", "package", "window_start", "window_end",
+            )
+            missing = [name for name in gate_fields if not hasattr(human_gate, name)]
+            if missing or human_gate.task_id != task_id:
+                raise ValueError("human gate metadata is incomplete or mismatched")
+            if (
+                human_binding.nonce != human_gate.nonce
+                or human_binding.issued_at < human_gate.window_start
+                or human_binding.issued_at >= human_gate.window_end
+                or human_binding.expires_at <= human_binding.issued_at
+                or human_binding.expires_at > human_gate.window_end
+            ):
+                raise ValueError("human binding lifetime or nonce is outside gate")
+            recent = conn.execute(
+                """
+                SELECT 1 FROM human_gate_bindings
+                WHERE task_id = ? AND session_id = ? AND created_at > ?
+                ORDER BY created_at ASC LIMIT 1
+                """,
+                (task_id, human_binding.session_id, now - 1),
+            ).fetchone()
+            if recent is not None:
+                raise ValueError("human gate binding rate limited")
+            binding_cur = conn.execute(
+                """
+                INSERT INTO human_gate_bindings (
+                    comment_id, task_id, board, principal, session_id, nonce,
+                    candidate_sha, manifest_sha, wheel_sha, package,
+                    issued_at, expires_at, signature, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    comment_id, task_id, human_gate.board, human_binding.principal,
+                    human_binding.session_id, human_binding.nonce,
+                    human_gate.candidate_sha, human_gate.manifest_sha,
+                    human_gate.wheel_sha, human_gate.package,
+                    human_binding.issued_at, human_binding.expires_at,
+                    human_binding.signature, now,
+                ),
+            )
+            _append_event(
+                conn,
+                task_id,
+                "human_gate_binding_issued",
+                {"binding_id": int(binding_cur.lastrowid or 0), "comment_id": comment_id},
+            )
+        return comment_id
 
 
 def list_comments(conn: sqlite3.Connection, task_id: str) -> list[Comment]:

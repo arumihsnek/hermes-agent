@@ -813,6 +813,22 @@ async def _plugin_api_runtime_gate(request: Request, call_next):
 
 
 # ---------------------------------------------------------------------------
+# Human-principal issuer — registered after the dashboard auth gate and before
+# plugin routes in Starlette execution order.  The implementation is lazy so
+# loopback/test imports retain the existing optional-auth behavior.
+# ---------------------------------------------------------------------------
+
+
+@app.middleware("http")
+async def _human_principal_issuer(request: Request, call_next):
+    from hermes_cli.dashboard_auth.human_issuer import (
+        human_principal_issuer_middleware,
+    )
+
+    return await human_principal_issuer_middleware(request, call_next)
+
+
+# ---------------------------------------------------------------------------
 # Dashboard OAuth auth gate — engaged only when start_server flags the
 # bind as non-loopback-without-insecure.  No-op pass-through in loopback
 # mode so the legacy auth_middleware (below) handles those binds via

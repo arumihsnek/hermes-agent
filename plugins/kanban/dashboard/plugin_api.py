@@ -52,6 +52,7 @@ from pydantic import BaseModel, Field
 
 from hermes_cli import kanban_db
 from hermes_cli import kanban_diagnostics as kd
+from hermes_cli.human_gate_registry import get_gate
 from hermes_cli.human_principal import verified_human_principal
 
 log = logging.getLogger(__name__)
@@ -1258,8 +1259,16 @@ def add_comment(task_id: str, payload: CommentBody, request: Request,
             provenance=provenance, session_id=session_id, secret=secret,
         )
         author = principal or "dashboard"
-        kanban_db.add_comment(conn, task_id, author=author, body=payload.body)
-        return {"ok": True, "author": author}
+        gate = get_gate(task_id) if principal == "user" else None
+        comment_id = kanban_db.add_comment(
+            conn,
+            task_id,
+            author=author,
+            body=payload.body,
+            human_binding=provenance if gate is not None else None,
+            human_gate=gate,
+        )
+        return {"ok": True, "author": author, "comment_id": comment_id}
     finally:
         conn.close()
 
