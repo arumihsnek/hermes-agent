@@ -19,6 +19,25 @@ TECHNICAL_PRINCIPALS = frozenset({
 })
 
 
+def canonical_session_id(session) -> str:
+    """Return the stable non-secret identity for an authenticated session.
+
+    Only provider, user ID, and organization ID participate in the binding.
+    Token and presentation fields are intentionally excluded so refreshes and
+    profile changes cannot silently change the HMAC session boundary.
+    """
+    try:
+        provider = str(getattr(session, "provider", "") or "")
+        user_id = str(getattr(session, "user_id", "") or "")
+        org_id = str(getattr(session, "org_id", "") or "")
+    except Exception:
+        return ""
+    if not provider or not user_id:
+        return ""
+    raw = f"{provider}\x00{user_id}\x00{org_id}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class HumanPrincipalBinding:
     principal: str
