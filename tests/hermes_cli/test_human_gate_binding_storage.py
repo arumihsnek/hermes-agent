@@ -272,7 +272,7 @@ def test_two_concurrent_consumers_produce_one_receipt(tmp_path):
     assert sum(receipt is not None for receipt in receipts) == 1
 
 
-def test_same_session_yes_flood_is_rate_limited_before_second_binding(tmp_path):
+def test_same_session_yes_flood_is_rejected_by_gate_one_shot_before_rate_limit(tmp_path):
     conn = make_board(tmp_path)
     gate = get_gate("t_d0f4f67e")
     binding = make_binding()
@@ -285,7 +285,7 @@ def test_same_session_yes_flood_is_rate_limited_before_second_binding(tmp_path):
         human_gate=gate,
     )
 
-    with pytest.raises(ValueError, match="rate limited"):
+    with pytest.raises(ValueError, match="already exists"):
         kb.add_comment(
             conn,
             "t_d0f4f67e",
@@ -297,6 +297,35 @@ def test_same_session_yes_flood_is_rate_limited_before_second_binding(tmp_path):
 
     assert conn.execute("SELECT COUNT(*) FROM human_gate_bindings").fetchone()[0] == 1
     assert conn.execute("SELECT COUNT(*) FROM task_comments").fetchone()[0] == 1
+
+
+def test_gate_is_one_shot_and_rejects_second_binding_after_consumption(tmp_path):
+    conn = make_board(tmp_path)
+    gate = get_gate("t_d0f4f67e")
+    binding = make_binding()
+    kb.add_comment(
+        conn,
+        "t_d0f4f67e",
+        author="user",
+        body="YES",
+        human_binding=binding,
+        human_gate=gate,
+    )
+    assert consume_human_gate_binding(
+        conn, gate=gate, secret=SECRET, now=NOW + 1,
+    ) is not None
+
+    with pytest.raises(ValueError, match="already consumed"):
+        kb.add_comment(
+            conn,
+            "t_d0f4f67e",
+            author="user",
+            body="YES",
+            human_binding=replace(binding, session_id="other-session"),
+            human_gate=gate,
+        )
+
+    assert conn.execute("SELECT COUNT(*) FROM human_gate_bindings").fetchone()[0] == 1
 
 
 def test_receipt_marker_is_exclusive_and_contains_no_binding_secret(tmp_path):

@@ -17,6 +17,9 @@ from typing import Any, Mapping, Optional
 TECHNICAL_PRINCIPALS = frozenset({
     "default", "dashboard", "kanban-webui", "chatgpt_mcp", "worker",
 })
+TECHNICAL_PRINCIPALS_CASEFOLD = frozenset(
+    principal.casefold() for principal in TECHNICAL_PRINCIPALS
+)
 
 
 def canonical_session_id(session) -> str:
@@ -71,7 +74,8 @@ def verify_binding(binding: HumanPrincipalBinding, *, secret: bytes,
     """Verify authenticity, session binding, lifetime, and principal policy."""
     now = int(time.time()) if now is None else int(now)
     principal = binding.principal.strip()
-    if (not secret or not principal or principal in TECHNICAL_PRINCIPALS
+    if (not secret or not principal
+            or principal.casefold() in TECHNICAL_PRINCIPALS_CASEFOLD
             or not binding.session_id or binding.session_id != session_id
             or not binding.nonce or binding.issued_at > now
             or binding.expires_at <= now or binding.expires_at <= binding.issued_at):

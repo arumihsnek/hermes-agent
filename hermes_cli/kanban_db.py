@@ -4622,6 +4622,18 @@ def add_comment(
                 or human_binding.expires_at > human_gate.window_end
             ):
                 raise ValueError("human binding lifetime or nonce is outside gate")
+            existing_gate = conn.execute(
+                """
+                SELECT consumed_at FROM human_gate_bindings
+                WHERE task_id = ?
+                ORDER BY id ASC LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+            if existing_gate is not None:
+                if existing_gate["consumed_at"] is not None:
+                    raise ValueError("human gate already consumed")
+                raise ValueError("human gate binding already exists")
             recent = conn.execute(
                 """
                 SELECT 1 FROM human_gate_bindings

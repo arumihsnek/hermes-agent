@@ -92,9 +92,8 @@ def _origin_is_valid(request: Request) -> bool:
     except ValueError:
         return False
     expected = f"{request.url.scheme}://{host.lower()}"
-    if origin_port is not None:
-        expected = f"{expected.rsplit(':', 1)[0] if ':' in host else expected}:{origin_port}"
-    return f"{parts.scheme}://{origin_host}{':' + str(origin_port) if origin_port is not None else ''}" == expected
+    normalized = f"{parts.scheme}://{origin_host}{':' + str(origin_port) if origin_port is not None else ''}"
+    return normalized == expected
 
 
 def _csrf_violation(request: Request) -> bool:

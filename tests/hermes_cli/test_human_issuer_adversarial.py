@@ -108,6 +108,12 @@ def test_origin_with_path_is_not_same_origin_header():
     assert issue_human_binding(request, body="YES", now=NOW, secret=SECRET) is None
 
 
+def test_origin_port_mismatch_is_not_same_origin_header():
+    request = make_request(headers={"origin": "http://localhost:8000"})
+
+    assert issue_human_binding(request, body="YES", now=NOW, secret=SECRET) is None
+
+
 def test_binding_ttl_is_capped_by_gate_window_without_grace_period():
     gate_end_minus_ten = 1787844890
     binding = issue_human_binding(
@@ -147,6 +153,30 @@ def test_all_technical_principals_are_rejected_even_with_valid_hmac():
         assert verified_human_principal(
             provenance=binding, session_id="sess-1", secret=SECRET, now=150,
         ) is None
+
+
+@pytest.mark.parametrize("principal", ["Dashboard", "DEFAULT", "Worker", "CHATGPT_MCP"])
+def test_case_variant_technical_principals_are_rejected(principal):
+    signature = sign_binding(
+        principal=principal,
+        session_id="sess-case",
+        nonce="nonce-case",
+        issued_at=100,
+        expires_at=200,
+        secret=SECRET,
+    )
+    binding = HumanPrincipalBinding(
+        principal=principal,
+        session_id="sess-case",
+        nonce="nonce-case",
+        issued_at=100,
+        expires_at=200,
+        signature=signature,
+    )
+
+    assert verified_human_principal(
+        provenance=binding, session_id="sess-case", secret=SECRET, now=150,
+    ) is None
 
 
 def test_one_bit_signature_tamper_is_rejected():
