@@ -370,6 +370,17 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
                                "two retries. Omit to use the dispatcher's "
                                "kanban.failure_limit config "
                                f"(default {kb.DEFAULT_FAILURE_LIMIT}).")
+    p_create.add_argument(
+        "--operation", default=None,
+        choices=("recovery", "update", "deploy", "restart", "promotion", "traffic_switch", "git_mutation"),
+        help="Risk-classified operation; side-effectful operations require a typed machine gate.",
+    )
+    p_create.add_argument("--from-sha", dest="candidate_from_sha", default=None,
+                          help="Exact 40-hex candidate source SHA for a governed operation")
+    p_create.add_argument("--to-sha", dest="candidate_to_sha", default=None,
+                          help="Exact 40-hex candidate target SHA for a governed operation")
+    p_create.add_argument("--authority-gate", dest="authority_gate_id", default=None,
+                          help="Canonical typed Human Gate id (never inferred from comments)")
     p_create.add_argument("--model", default=None, dest="model_override",
                           help="Pin the worker to this model (passed as "
                                "-m <model>) without changing the profile's "
@@ -1623,6 +1634,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
             goal_mode=bool(getattr(args, "goal_mode", False)),
             goal_max_turns=getattr(args, "goal_max_turns", None),
             initial_status=getattr(args, "initial_status", "running"),
+            operation=getattr(args, "operation", None),
+            candidate_from_sha=getattr(args, "candidate_from_sha", None),
+            candidate_to_sha=getattr(args, "candidate_to_sha", None),
+            authority_gate_id=getattr(args, "authority_gate_id", None),
         )
         task = kb.get_task(conn, task_id)
     if getattr(args, "json", False):

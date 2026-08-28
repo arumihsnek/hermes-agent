@@ -3071,6 +3071,72 @@ def terminal_tool(
                 desc = approval.get("description", "flagged as dangerous")
                 approval_note = f"Command was flagged ({desc}) and auto-approved by smart approval."
 
+        # Governed worker Git mutations cross a second, structured boundary.
+        # Prompt approval/--force is not a substitute for the task-bound gate,
+        # candidate SHA binding, or semantic operation allowlist.  Read-only
+        # commands and ordinary tasks remain on the existing path.
+        #
+        # Blocker B6 (review1086 finding 6): the structured policy boundary is
+        # NOT conditional on env_type. Whenever a command is classified as a
+        # governed Git mutation, the check must run and must DENY unless a
+        # complete, resolvable worker context exists (task + run + local repo
+        # identity). Non-local backends and context-missing invocations deny
+        # rather than bypass; only explicitly read-only git usage is carved
+        # out so safe ordinary terminal work is unchanged.
+        _governed_op = None
+        try:
+            from hermes_cli.recovery_governance import (
+                classify_git_mutation as _classify, MutationDenied as _MutationDenied,
+            )
+            _governed_op = _classify(command)
+        except Exception:
+            _governed_op = "git_mutation"  # classifier unavailable: assume worst
+            from hermes_cli.recovery_governance import MutationDenied as _MutationDenied
+        if _governed_op is not None:
+            def _deny(reason: str) -> str:
+                logger.warning(
+                    "Blocked governed terminal mutation (%s): %s",
+                    reason, _safe_command_preview(command),
+                )
+                return json.dumps({
+                    "output": "",
+                    "exit_code": 1,
+                    "error": f"Governance denied ({reason})",
+                    "status": "blocked",
+                }, ensure_ascii=False)
+
+            governed_task_id = (
+                os.environ.get("HERMES_KANBAN_TASK") or task_id or ""
+            ).strip()
+            governed_run_raw = os.environ.get("HERMES_KANBAN_RUN_ID", "").strip()
+            if not governed_task_id or not governed_run_raw:
+                return _deny("worker_context_missing")
+            if env_type != "local":
+                return _deny("non_local_execution_context")
+            try:
+                governed_run_id = int(governed_run_raw)
+            except ValueError:
+                return _deny("malformed_run_context")
+            try:
+                effective_cwd = _resolve_command_cwd(
+                    workdir=workdir,
+                    default_cwd=cwd,
+                    session_key=session_key,
+                    env_type=env_type,
+                )
+                from hermes_cli import kanban_db as _governance_kb
+                from hermes_cli.recovery_governance import prepare_terminal_mutation
+                with _governance_kb.connect_closing() as _governance_conn:
+                    prepare_terminal_mutation(
+                        _governance_conn,
+                        task_id=governed_task_id,
+                        run_id=governed_run_id,
+                        command=command,
+                        cwd=effective_cwd,
+                    )
+            except (_MutationDenied, ValueError) as exc:
+                return _deny(str(exc))
+
         # Prepare command for execution
         pty_disabled_reason = None
         effective_pty = pty

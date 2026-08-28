@@ -1,0 +1,159 @@
+{
+  "candidate_task": "t_5eb2daf2",
+  "supersedes_candidate": "26748770844c5c8441ff6e99b326572551a952c1",
+  "review_generation_bound": "review1086 (independent verification addendum, t_2b279f08)",
+  "board": "hermes-chatgpt-mcp",
+  "tenant": "upstream-update-20260823",
+  "status": "remediated-candidate-eight-blockers-closed-awaiting-independent-acceptance",
+  "branch": "recovery/governance-primitives-remediation-3-t5eb2daf2",
+  "worktree": "/home/ubuntu/.hermes/kanban/boards/hermes-chatgpt-mcp/workspaces/t_5eb2daf2/wt",
+
+  "identity": {
+    "merge_base": "165d1849e25c7653a4c1879ca8410475eb8a7d52",
+    "candidate_head_ref": "recovery-governance-remediation-final-20260825",
+    "candidate_head": "bound by annotated tag above; resolve with: git rev-parse recovery-governance-remediation-final-20260825^{commit}",
+    "porcelain_clean_required": true,
+    "verification_commands": [
+      "git -C <worktree> merge-base HEAD 165d1849e25c7653a4c1879ca8410475eb8a7d52",
+      "git -C <worktree> rev-parse recovery-governance-remediation-final-20260825^{commit}",
+      "git -C <worktree> rev-list --reverse 165d1849e25c7653a4c1879ca8410475eb8a7d52..HEAD",
+      "git -C <worktree> diff --binary 165d1849e25c7653a4c1879ca8410475eb8a7d52..HEAD | sha256sum",
+      "git -C <worktree> status --porcelain=v1",
+      "git -C <worktree> diff --check 165d1849e25c7653a4c1879ca8410475eb8a7d52..HEAD"
+    ]
+  },
+
+  "implementation_commits_ordered": [
+    {"sha": "683897ccd9014c7242d9ee12b413c2a79ba96175", "subject": "Add recovery governance primitives"},
+    {"sha": "22fccd2ca4b605708e50cd1acc0f02e88a9c2c22", "subject": "Document recovery governance candidate manifest"},
+    {"sha": "baf656d17b509a6a4b2723d0ff8cdd66ca35cdd2", "subject": "Harden governance policy test isolation"},
+    {"sha": "95dc0d33e5ef7c1462aa30b2dabe3f32b0054368", "subject": "Record verified candidate commit series"},
+    {"sha": "b180ec1c61d7e30148689f2d33c6dc10a8de579a", "subject": "Enforce governed Git mutations at terminal boundary"},
+    {"sha": "26748770844c5c8441ff6e99b326572551a952c1", "subject": "Record terminal mutation enforcement"},
+    {"sha": "e3f52a483731965c4594b2d38560cbdc0552edea", "subject": "governance: mandatory candidate binding + authority-gated READY transitions + atomic gate materialization + repo-bound SHA validation + typed-risk creation schema (closes review1086 findings 1-5)"},
+    {"sha": "65af2c98c17c91602573eaf80b95d6a791f356fd", "subject": "governance: fail-closed terminal mutation boundary independent of env_type/context (closes review1086 finding 6)"},
+    {"sha": "f89fa2f50722b2034155b36fa233351d17986ec3", "subject": "governance: append-only pin ledger with tamper-evident event sequence (closes review1086 finding 8)"},
+    {"sha": "TERMINAL_MANIFEST_COMMIT_BOUND_BY_TAG", "subject": "governance: read-only git carve-out at terminal boundary + review1086 adversarial regression suite; regenerate candidate manifest (closes review1086 finding 7)"}
+  ],
+
+  "patch_diff_sha256": {
+    "code_freeze_commit": "76570b62d74dfaff364faa6bf6b0a3f8a9bf6ad8",
+    "code_freeze_diff_sha256": "05ca20ffc051759bf89e487a9b54ede6b612ca2833c1d3a8159c9b6371c0adf4",
+    "note": "sha256 of 'git diff --binary 165d1849e25c7653a4c1879ca8410475eb8a7d52..<code_freeze_commit>' captured when all code/test changes were complete. The single later commit is this manifest document itself (docs/ only, no code); resolve the terminal head via the tag and verify the full-range hash with identity.verification_commands."
+  },
+
+  "changed_files": [
+    "docs/recovery-governance-primitives-candidate-20260824.json",
+    "hermes_cli/backup.py",
+    "hermes_cli/kanban.py",
+    "hermes_cli/kanban_db.py",
+    "hermes_cli/recovery_governance.py",
+    "tests/hermes_cli/test_recovery_governance_primitives.py",
+    "tests/hermes_cli/test_review1086_remediation.py",
+    "tools/kanban_tools.py",
+    "tools/terminal_tool.py"
+  ],
+  "diffstat_totals": "+2028/-12 across 9 files measured at code freeze 76570b62d74dfaff364faa6bf6b0a3f8a9bf6ad8 (this manifest document's own later edits excluded); recompute over the tagged head for the full-range figure",
+
+  "blocker_closure": {
+    "B1_mandatory_candidate_binding": {
+      "commits": ["e3f52a4837"],
+      "mechanism": "authority_status() denies side-effectful ops without task-bound from/to SHAs matching the gate exactly (authority_candidate_binding_missing); create_task rejects side-effectful creation lacking both candidate SHAs",
+      "tests": ["test_b1_unbound_governed_creation_fails_closed", "test_b1_unrelated_gate_shas_cannot_authorize_bound_task"]
+    },
+    "B2_authority_gated_ready_transitions": {
+      "commits": ["e3f52a4837"],
+      "mechanism": "ready_transition_authority() gates unblock_task, reopen_review_task, reconcile_orphaned_running; sticky explicit block survives missing/revoked/consumed authority; denials emit unblock_denied/reopen_denied/reconcile_denied events",
+      "tests": ["test_b2_revoked_authority_never_yields_ready_via_unblock", "test_b2_reopen_review_requires_authority", "test_b2_reconcile_orphaned_running_denied_without_authority", "test_b2_sticky_explicit_block_survives_gate_loss_but_ordinary_unblock_works"]
+    },
+    "B3_atomic_gate_materialization": {
+      "commits": ["e3f52a4837"],
+      "mechanism": "materialize_human_gate requires existing target task; gate INSERT + task binding wrapped in one write_txn with rowcount check; duplicate gate_id / reused nonce fail; no partial auth rows on failure",
+      "tests": ["test_b3_materialize_requires_existing_task_and_is_atomic"]
+    },
+    "B4_repo_bound_sha_validation": {
+      "commits": ["e3f52a4837"],
+      "mechanism": "validate_declared_sha(authoritative=True, repo=...) resolves text via 'git cat-file -e <sha>^{object}'; arbitrary 40-hex non-objects rejected in authoritative paths (mutation-policy install, gate materialization); historical reads remain readable and flagged non-authoritative",
+      "tests": ["test_b4_repo_bound_validation_rejects_non_objects", "test_b4_mutation_policy_install_rejects_fake_target"]
+    },
+    "B5_typed_risk_creation_schema": {
+      "commits": ["e3f52a4837"],
+      "mechanism": "public KANBAN_CREATE_SCHEMA expresses operation (enum of 7 risk classes), from_sha/to_sha (40-hex pattern), authority_gate; handler forwards all four; storage layer enforces full binding for side-effectful creation; required stays ['title','assignee'] so non-side-effectful roots remain compatible",
+      "tests": ["test_b5_public_schema_expresses_operation_from_to_authority_gate", "test_b5_handler_forwards_typed_risk_fields"]
+    },
+    "B6_fail_closed_terminal_boundary": {
+      "commits": ["65af2c98c1", "TERMINAL_MANIFEST_COMMIT_BOUND_BY_TAG"],
+      "mechanism": "structured governed-mutation check runs whenever classify_git_mutation(command) is non-None regardless of env_type; missing HERMES_KANBAN_TASK/RUN_ID denies (worker_context_missing); non-local backends deny (non_local_execution_context); malformed run ids deny; classifier failure assumes worst case; genuinely read-only git subcommands carved out so safe ordinary usage still works, with composition classified by worst member so a read-only prefix cannot launder a mutation",
+      "tests": ["test_b6_classifier_catches_semantic_aliases", "test_b6_missing_worker_context_denies_at_boundary"]
+    },
+    "B7_regenerated_manifest": {
+      "commits": ["TERMINAL_MANIFEST_COMMIT_BOUND_BY_TAG"],
+      "mechanism": "this document: regenerated from the final commit graph at freeze time, including merge_base, full ordered commit list, tag-bound exact HEAD, patch/diff hash, changed files/tests, rollback identity; self-verification via the listed identity.verification_commands",
+      "tests": []
+    },
+    "B8_append_only_pin_ledger": {
+      "commits": ["f89fa2f507"],
+      "mechanism": "pin_snapshot/retire_snapshot_pin append tamper-evident JSONL events (.pins/<id>.jsonl) with monotonic seq; crash-safe atomic append (fsync + rename from full prior content); retirement explicit and separately recorded; double-retire and retire-of-unknown fail; pinned_snapshot_ids returns None on any malformed line (unknown event, id mismatch, seq gap, bad JSON) and _prune_quick_snapshots skips the whole pass; active pins survive KEEP=1 prune",
+      "tests": ["test_b8_ledger_survives_multiple_pin_retire_cycles_and_keep_one_prune", "test_b8_tampered_ledger_fails_closed", "test_b8_retire_of_unknown_or_already_retired_pin_fails"]
+    }
+  },
+
+  "tests": {
+    "adversarial_remediation_suite": {
+      "command": "HERMES_KANBAN_DB=/tmp/unused python3 -m pytest tests/hermes_cli/test_review1086_remediation.py -q",
+      "result": "16 passed"
+    },
+    "governance_primitives_suite": {
+      "command": "HERMES_KANBAN_DB=/tmp/unused python3 -m pytest tests/hermes_cli/test_recovery_governance_primitives.py -q",
+      "result": "14 passed"
+    },
+    "combined_isolated_suite": {
+      "command": "HERMES_KANBAN_DB=/tmp/unused python3 -m pytest tests/hermes_cli/test_recovery_governance_primitives.py tests/hermes_cli/test_kanban_db.py tests/hermes_cli/test_kanban_block_kinds.py tests/hermes_cli/test_kanban_blocked_sticky.py tests/hermes_cli/test_kanban_promote.py tests/hermes_cli/test_kanban_cli.py tests/hermes_cli/test_review1086_remediation.py -q",
+      "result": "70 passed, 1 skipped"
+    },
+    "environmental_failure_classification": {
+      "historical_failures": [
+        "tests/hermes_cli/test_kanban_reclaim_claim_lock_guard.py",
+        "tests/hermes_cli/test_kanban_review_surfaces.py",
+        "tests/hermes_cli/test_kanban_core_functionality.py"
+      ],
+      "classification": "pre-existing/environmental (order/parallelism/resource dependent), reproduced on baseline 165d1849 by prior reviews; unchanged by remediation",
+      "isolated_rerun_result": "35 passed, 0 failed",
+      "scope_policy": "out of scope per card unless remediation changes classification; it does not"
+    },
+    "isolation": "all suites run against temporary SQLite/filesystem fixtures with HERMES_KANBAN_DB redirected away from the canonical board DB; canonical DB only read for verification"
+  },
+
+  "compatibility_and_migration_notes": [
+    "No new schema migration in remediation commits; governance tables/columns (tasks.governance_operation, candidate_from_sha/to_sha, authority_gate_id, explicit_blocked, recovery_authorizations, recovery_side_effects, recovery_mutation_policies) were introduced by the base candidate commits.",
+    "kanban_create public schema gains four OPTIONAL fields (operation, from_sha, to_sha, authority_gate); omitted fields preserve existing behavior for non-side-effectful roots; required list unchanged.",
+    "Pin store format moves from mutable .pins/<id>.json to append-only .pins/<id>.jsonl ledgers. Pre-ledger .json pin files are not read by the ledger reader; this is acceptable because the mutable-JSON pin format never shipped beyond this isolated candidate lineage (live main 165d1849 has no pin code at all).",
+    "classify_git_mutation now returns None for genuinely read-only git invocations; callers relying on the previous conservative catch-all for read-only commands will see them pass through to the ordinary dangerous-command guard instead of the structured policy boundary.",
+    "Governance denial error strings de-duplicated ('Governance denied (<reason>)')."
+  ],
+
+  "rollback_identity": {
+    "branch": "recovery/governance-primitives-remediation-3-t5eb2daf2",
+    "range_to_revert": "165d1849e25c7653a4c1879ca8410475eb8a7d52..recovery-governance-remediation-final-20260825",
+    "procedure": "Isolated branch only: 'git tag -d recovery-governance-remediation-final-20260825 && git branch -D recovery/governance-primitives-remediation-3-t5eb2daf2' discards the candidate; or 'git revert --no-commit <range>' on a fresh branch for an inverse patch. Live main (165d1849) never received these commits; no service restart/deploy is implicated."
+  },
+
+  "safety_attestations": {
+    "live_main_mutated": false,
+    "live_main_head_verified": "165d1849e25c7653a4c1879ca8410475eb8a7d52 (porcelain 0 at manifest generation time)",
+    "service_restart_performed": false,
+    "deploy_performed": false,
+    "oauth_dcr_mutated": false,
+    "gate_normalization_performed": false,
+    "protected_board_cards_touched": [],
+    "merge_of_t_c7bc15c6_performed": false,
+    "accept_or_reparent_performed": false,
+    "canonical_board_fixture_mutation": false
+  },
+
+  "known_residuals": [
+    "Independent acceptance generation (t_0e2ebf48) has not run on this remediated head; this manifest grants zero integration/deploy authority.",
+    "Full tests/hermes_cli sweep retains known environmental failures under parallel load, unchanged from baseline classification.",
+    "Runtime callers must install a task-bound MutationPolicy before any governed Git mutation; missing policy fails closed."
+  ]
+}
