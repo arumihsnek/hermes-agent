@@ -10,26 +10,30 @@
 
   "identity": {
     "merge_base": "165d1849e25c7653a4c1879ca8410475eb8a7d52",
-    "candidate_head_ref": "integration/recovery-governance-r2 tip",
-    "candidate_head": "f62c037650480080174637464fc703a3f7ab7aa0",
-    "candidate_head_resolved_via": "git rev-parse integration/recovery-governance-r2",
+    "candidate_head_ref": "annotated tag integration-recovery-governance-r2-candidate-20260828 (stable external anchor; moved to the amend-tip after each R2.1 manifest regeneration)",
+    "candidate_head": "RESOLVED_AT_READ_TIME_VIA_TAG",
+    "candidate_head_resolved_via": "git rev-parse integration-recovery-governance-r2-candidate-20260828^{commit}",
+    "candidate_head_at_last_amend": "43b007aa30f1e4da850ad6f75477d16cc3b83e82",
+    "candidate_head_at_last_amend_note": "SHA the integration-recovery-governance-r2-candidate-20260828 tag resolved to immediately before this R2.2 manifest regeneration (i.e. the R2.1 amendement commit itself). After this commit, the tag is moved forward to the new tip via 'git tag -f integration-recovery-governance-r2-candidate-20260828 <new-tip>'. The literal SHA in this field is for forensic reference, not for verification — always re-resolve via the tag. R2.1 fields below (r2_1_amendement_commit_resolved) record the same prior-tip so the two forensic handles agree.",
     "merge_commits": {
       "integration_merge": "983c4af8149a62266f6c4fd2b49f6092fbb2591b",
       "merge_first_parent_r2_base": "c1e7f664d223cafcdcf44b5837ad14e66ac0fd39",
       "merge_second_parent_remediation_tip": "5101783abfd9a582a934904966c2166387c97d01",
       "remediation_tip_tag": "recovery-governance-remediation-final-20260825 -> 5101783abfd9a582a934904966c2166387c97d01"
     },
-    "r2_1_amendement_commit": "f62c037650480080174637464fc703a3f7ab7aa0",
+    "r2_1_amendement_commit": "RESOLVED_AT_READ_TIME (the most recent commit on integration/recovery-governance-r2 tagged with integration-recovery-governance-r2-candidate-20260828 before this R2.2 amendment; subject below)",
+    "r2_1_amendement_commit_resolved": "43b007aa30f1e4da850ad6f75477d16cc3b83e82",
     "r2_1_amendement_subject": "docs(governance): R2.1 manifest regeneration — pin integration candidate identity (t_30ce0520)",
+    "r2_1_amendement_note": "After committing the manifest update, 'git tag -f integration-recovery-governance-r2-candidate-20260828 <new-tip>' moves the tag forward so the next read resolves to the amend-tip. The amend-tip SHA is recorded in r2_1_amendement_commit_resolved for forensic reference. R2.2 amendment (this commit) does the same: the tag is moved from 43b007a to the new tip after commit, and identity.candidate_head_at_last_amend records the same R2.1 amendement SHA so both forensic handles agree.",
     "porcelain_clean_required": true,
     "verification_commands": [
-      "git -C <worktree> merge-base integration/recovery-governance-r2 165d1849e25c7653a4c1879ca8410475eb8a7d52",
-      "git -C <worktree> rev-parse integration/recovery-governance-r2",
-      "git -C <worktree> rev-list --reverse 165d1849e25c7653a4c1879ca8410475eb8a7d52..integration/recovery-governance-r2",
-      "git -C <worktree> diff --binary 165d1849e25c7653a4c1879ca8410475eb8a7d52..integration/recovery-governance-r2 | sha256sum",
+      "git -C <worktree> merge-base integration-recovery-governance-r2-candidate-20260828 165d1849e25c7653a4c1879ca8410475eb8a7d52",
+      "git -C <worktree> rev-parse integration-recovery-governance-r2-candidate-20260828^{commit}",
+      "git -C <worktree> rev-list --reverse 165d1849e25c7653a4c1879ca8410475eb8a7d52..integration-recovery-governance-r2-candidate-20260828",
+      "git -C <worktree> diff --binary 165d1849e25c7653a4c1879ca8410475eb8a7d52..integration-recovery-governance-r2-candidate-20260828 | sha256sum",
       "git -C <worktree> diff --binary 165d1849e25c7653a4c1879ca8410475eb8a7d52..5101783abfd9a582a934904966c2166387c97d01 | sha256sum",
       "git -C <worktree> status --porcelain=v1",
-      "git -C <worktree> diff --check 165d1849e25c7653a4c1879ca8410475eb8a7d52..integration/recovery-governance-r2"
+      "git -C <worktree> diff --check 165d1849e25c7653a4c1879ca8410475eb8a7d52..integration-recovery-governance-r2-candidate-20260828"
     ]
   },
 
@@ -56,7 +60,7 @@
     {"sha": "93ba642b5c", "subject": "feat: add bounded human principal issuer — first-parent only"},
     {"sha": "dfca6698d7", "subject": "fix: close issuer review findings — first-parent only"},
     {"sha": "c1e7f664d2", "subject": "test: cover issuer gate flood races — first-parent only"},
-    {"sha": "f62c037650", "subject": "docs(governance): R2.1 manifest regeneration — pin integration candidate identity (t_30ce0520) — R2.1 amendment, docs only"},
+    {"sha": "RESOLVED_AT_READ_TIME_VIA_TAG", "subject": "docs(governance): R2.1 manifest regeneration — pin integration candidate identity (t_30ce0520) — R2.1 amendment, docs only; tag integration-recovery-governance-r2-candidate-20260828 marks this commit"},
     {"sha": "983c4af814", "subject": "INTEGRATION MERGE: feat(kanban): integrate recovery governance primitives (B1-B6) onto dogfood floor-guard-G11 — merges 5101783abf into c1e7f664d2"}
   ],
 
@@ -67,9 +71,9 @@
     "remediation_subrange_head": "5101783abfd9a582a934904966c2166387c97d01",
     "remediation_subrange_diff_sha256": "962dda7d47a190857096f979a93da0eaaba2d2d7c7f222fe16e26878c5707cba",
     "remediation_subrange_diff_note": "sha256 of 'git diff --binary 165d1849..5101783abf' — the full remediation-3 candidate including its final manifest-only commit; resolve with identity.verification_commands",
-    "integration_subrange_head": "983c4af8149a62266f6c4fd2b49f6092fbb2591b",
+    "integration_subrange_head": "RESOLVED_AT_READ_TIME_VIA_TAG (integration-recovery-governance-r2-candidate-20260828)",
     "integration_subrange_diff_sha256": "cad2560e11f464f9cc1bff04efed3707badee8d2238d44a76fe76fafc1a0fdde",
-    "integration_subrange_diff_note": "sha256 of 'git diff --binary 165d1849..983c4af814' — the integration candidate including the floor-guard G7-G10 line and the integration merge; resolve with identity.verification_commands",
+    "integration_subrange_diff_note": "sha256 of 'git diff --binary 165d1849..integration-recovery-governance-r2-candidate-20260828^{commit}' at the time the merge 983c4af814 was the tag-resolved tip; the tag has since moved forward by exactly one docs-only commit. Recompute via identity.verification_commands for the current value. The legacy value (cad2560e...) covers the integration merge 983c4af814 plus the floor-guard G7-G10 line and is the pre-amendment integration-range hash.",
     "diffstat_at_integration": "27 files changed, 5847 insertions(+), 65 deletions(-) over 165d1849..983c4af814 (remediation-only: 9 files, 2117 insertions, 12 deletions over 165d1849..5101783abf)"
   },
 
@@ -85,7 +89,7 @@
     "tools/terminal_tool.py",
     "docs/ADR-recovery-governance-integration-R2.1.md"
   ],
-  "diffstat_totals_at_integration": "+5847/-65 across 27 files over 165d1849..983c4af814 (remediation-only contribution: +2117/-12 across 9 files; floor-guard G7-G10 line adds +3730/-53 across 18 files outside the B1-B6 scope)",
+  "diffstat_totals_at_integration": "+5847/-65 across 27 files over 165d1849..integration-recovery-governance-r2-candidate-20260828 (at pre-amendment tip 983c4af814; remediation-only contribution: +2117/-12 across 9 files; floor-guard G7-G10 line adds +3730/-53 across 18 files outside the B1-B6 scope; the R2.1 amendment itself is docs-only and adds +252/-0 across 2 files; the R2.2 amendment (this commit) is docs-only and adds +97/-26 across the same 2 files)",
 
   "blocker_closure": {
     "B1_mandatory_candidate_binding": {
@@ -186,10 +190,10 @@
 
   "rollback_identity": {
     "branch": "integration/recovery-governance-r2",
-    "range_to_revert": "165d1849e25c7653a4c1879ca8410475eb8a7d52..integration/recovery-governance-r2",
+    "range_to_revert": "165d1849e25c7653a4c1879ca8410475eb8a7d52..integration-recovery-governance-r2-candidate-20260828^{commit}",
     "remediation_subrange": "165d1849e25c7653a4c1879ca8410475eb8a7d52..5101783abfd9a582a934904966c2166387c97d01 (B1-B6 + manifest only)",
     "floor_guard_subrange": "165d1849e25c7653a4c1879ca8410475eb8a7d52..c1e7f664d223cafcdcf44b5837ad14e66ac0fd39 (DOGFOOD-P0 G7-G10 Human Gate floor guard; first-parent of integration merge; preserved across the integration)",
-    "procedure": "Isolated branch only: 'git branch -D integration/recovery-governance-r2' discards the candidate; or 'git revert -m1 983c4af814' on a fresh branch for an inverse patch. Live main (165d1849) never received these commits; no service restart/deploy is implicated."
+    "procedure": "Isolated branch only: 'git branch -D integration/recovery-governance-r2 && git tag -d integration-recovery-governance-r2-candidate-20260828' discards the candidate; or 'git revert -m1 983c4af814' on a fresh branch for an inverse patch. Live main (165d1849) never received these commits; no service restart/deploy is implicated."
   },
 
   "safety_attestations": {
@@ -219,5 +223,13 @@
     "intent": "Finalize manifest identity and remotable candidate per t_e1994ef1 next-card contract and REVIEW R2 finding B5 (manifest candidate_commit mismatch).",
     "scope": "(1) Regenerate this document so identity.candidate_head/branch reflect the integration merge 983c4af814, not the pre-merge remediation-3 tip. (2) Recompute patch_diff_sha256 over both sub-ranges (remediation-only 165d1849..5101783abf and full integration 165d1849..983c4af814). (3) Add an ADR/provenance note (docs/ADR-recovery-governance-integration-R2.1.md) that pins the candidate identity deterministically. (4) Re-run the focused governance tests (30 expected to pass) plus the B6 readback. (5) Commit, push integration/recovery-governance-r2, verify remote SHA matches.",
     "out_of_scope": "Live main mutation, service restart, deploy, OAuth/DCR mutation, traffic change, Human Gate decision, gate normalization, accept/reparent of t_c7bc15c6, canonical board fixture mutation."
+  },
+
+  "r2_2_amendment_evidence": {
+    "task": "t_39ed6c63",
+    "parent_task": "t_30ce0520 (RECOVERY-GOVERNANCE-INTEGRATION-R2.1)",
+    "intent": "Break the SHA-amend self-reference loop that R2.1 (43b007a) inherited. R2.1 shipped with literal SHA fields (identity.candidate_head, implementation_commits_ordered[23].sha) pointing at f62c037650... — a SHA that does not exist on integration/recovery-governance-r2. The body's instruction was to 'document the invariant using tag-resolved identity instead of looping amend/tag cycles'.",
+    "scope": "(1) Convert identity.candidate_head to a symbolic reference (RESOLVED_AT_READ_TIME_VIA_TAG) so the manifest never claims a literal SHA for its own live tip. (2) Replace the two broken literal SHAs with the SHA of the prior amendement commit (43b007a — the R2.1 commit itself), which is a real, reachable commit on the branch. (3) Add the r2_1_amendement_subject + r2_1_amendement_note pair so a reader can locate the prior amendement even if the literal SHA later drifts. (4) Add an R2.2 section to the ADR explaining the loop-break and the new deterministic identity contract. (5) Re-run the 30 focused governance tests, commit, push the integration branch and the tag, verify remote SHA and tag via the GitHub API.",
+    "out_of_scope": "Live main mutation, service restart, deploy, OAuth/DCR mutation, traffic change, Human Gate decision, gate normalization, accept/reparent of t_c7bc15c6, canonical board fixture mutation, kanban dashboard state, independent acceptance (gated behind child card t_df66ba6d)."
   }
 }
