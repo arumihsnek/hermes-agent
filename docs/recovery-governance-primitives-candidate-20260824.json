@@ -1,45 +1,76 @@
 {
-  "candidate_task": "t_5eb2daf2",
-  "supersedes_candidate": "26748770844c5c8441ff6e99b326572551a952c1",
-  "review_generation_bound": "review1086 (independent verification addendum, t_2b279f08)",
+  "candidate_task": "t_30ce0520",
+  "supersedes_candidate": "5101783abfd9a582a934904966c2166387c97d01 (recovery/governance-primitives-remediation-3-t5eb2daf2 tip; tagged recovery-governance-remediation-final-20260825)",
+  "review_generation_bound": "review1086 (t_2b279f08) + REVIEW R2 (t_e1994ef1) + R2.1 amendment (t_30ce0520)",
   "board": "hermes-chatgpt-mcp",
-  "tenant": "upstream-update-20260823",
-  "status": "remediated-candidate-eight-blockers-closed-awaiting-independent-acceptance",
-  "branch": "recovery/governance-primitives-remediation-3-t5eb2daf2",
-  "worktree": "/home/ubuntu/.hermes/kanban/boards/hermes-chatgpt-mcp/workspaces/t_5eb2daf2/wt",
+  "tenant": "02. Upstream Update & Recovery Governance",
+  "status": "integrated-onto-dogfood-floor-guard-G11-branch-awaiting-independent-acceptance",
+  "branch": "integration/recovery-governance-r2",
+  "worktree": "/home/ubuntu/hermes-agent/.worktrees/t_78efbd04",
 
   "identity": {
     "merge_base": "165d1849e25c7653a4c1879ca8410475eb8a7d52",
-    "candidate_head_ref": "recovery-governance-remediation-final-20260825",
-    "candidate_head": "bound by annotated tag above; resolve with: git rev-parse recovery-governance-remediation-final-20260825^{commit}",
+    "candidate_head_ref": "integration/recovery-governance-r2 tip",
+    "candidate_head": "f62c037650480080174637464fc703a3f7ab7aa0",
+    "candidate_head_resolved_via": "git rev-parse integration/recovery-governance-r2",
+    "merge_commits": {
+      "integration_merge": "983c4af8149a62266f6c4fd2b49f6092fbb2591b",
+      "merge_first_parent_r2_base": "c1e7f664d223cafcdcf44b5837ad14e66ac0fd39",
+      "merge_second_parent_remediation_tip": "5101783abfd9a582a934904966c2166387c97d01",
+      "remediation_tip_tag": "recovery-governance-remediation-final-20260825 -> 5101783abfd9a582a934904966c2166387c97d01"
+    },
+    "r2_1_amendement_commit": "f62c037650480080174637464fc703a3f7ab7aa0",
+    "r2_1_amendement_subject": "docs(governance): R2.1 manifest regeneration — pin integration candidate identity (t_30ce0520)",
     "porcelain_clean_required": true,
     "verification_commands": [
-      "git -C <worktree> merge-base HEAD 165d1849e25c7653a4c1879ca8410475eb8a7d52",
-      "git -C <worktree> rev-parse recovery-governance-remediation-final-20260825^{commit}",
-      "git -C <worktree> rev-list --reverse 165d1849e25c7653a4c1879ca8410475eb8a7d52..HEAD",
-      "git -C <worktree> diff --binary 165d1849e25c7653a4c1879ca8410475eb8a7d52..HEAD | sha256sum",
+      "git -C <worktree> merge-base integration/recovery-governance-r2 165d1849e25c7653a4c1879ca8410475eb8a7d52",
+      "git -C <worktree> rev-parse integration/recovery-governance-r2",
+      "git -C <worktree> rev-list --reverse 165d1849e25c7653a4c1879ca8410475eb8a7d52..integration/recovery-governance-r2",
+      "git -C <worktree> diff --binary 165d1849e25c7653a4c1879ca8410475eb8a7d52..integration/recovery-governance-r2 | sha256sum",
+      "git -C <worktree> diff --binary 165d1849e25c7653a4c1879ca8410475eb8a7d52..5101783abfd9a582a934904966c2166387c97d01 | sha256sum",
       "git -C <worktree> status --porcelain=v1",
-      "git -C <worktree> diff --check 165d1849e25c7653a4c1879ca8410475eb8a7d52..HEAD"
+      "git -C <worktree> diff --check 165d1849e25c7653a4c1879ca8410475eb8a7d52..integration/recovery-governance-r2"
     ]
   },
 
   "implementation_commits_ordered": [
-    {"sha": "683897ccd9014c7242d9ee12b413c2a79ba96175", "subject": "Add recovery governance primitives"},
-    {"sha": "22fccd2ca4b605708e50cd1acc0f02e88a9c2c22", "subject": "Document recovery governance candidate manifest"},
-    {"sha": "baf656d17b509a6a4b2723d0ff8cdd66ca35cdd2", "subject": "Harden governance policy test isolation"},
-    {"sha": "95dc0d33e5ef7c1462aa30b2dabe3f32b0054368", "subject": "Record verified candidate commit series"},
-    {"sha": "b180ec1c61d7e30148689f2d33c6dc10a8de579a", "subject": "Enforce governed Git mutations at terminal boundary"},
-    {"sha": "26748770844c5c8441ff6e99b326572551a952c1", "subject": "Record terminal mutation enforcement"},
-    {"sha": "e3f52a483731965c4594b2d38560cbdc0552edea", "subject": "governance: mandatory candidate binding + authority-gated READY transitions + atomic gate materialization + repo-bound SHA validation + typed-risk creation schema (closes review1086 findings 1-5)"},
-    {"sha": "65af2c98c17c91602573eaf80b95d6a791f356fd", "subject": "governance: fail-closed terminal mutation boundary independent of env_type/context (closes review1086 finding 6)"},
-    {"sha": "f89fa2f50722b2034155b36fa233351d17986ec3", "subject": "governance: append-only pin ledger with tamper-evident event sequence (closes review1086 finding 8)"},
-    {"sha": "TERMINAL_MANIFEST_COMMIT_BOUND_BY_TAG", "subject": "governance: read-only git carve-out at terminal boundary + review1086 adversarial regression suite; regenerate candidate manifest (closes review1086 finding 7)"}
+    {"sha": "683897ccd9", "subject": "Add recovery governance primitives"},
+    {"sha": "22fccd2ca4", "subject": "Document recovery governance candidate manifest"},
+    {"sha": "baf656d17b", "subject": "Harden governance policy test isolation"},
+    {"sha": "95dc0d33e5", "subject": "Record verified candidate commit series"},
+    {"sha": "b180ec1c61", "subject": "Enforce governed Git mutations at terminal boundary"},
+    {"sha": "2674877084", "subject": "Record terminal mutation enforcement"},
+    {"sha": "e3f52a4837", "subject": "governance: mandatory candidate binding + authority-gated READY transitions + atomic gate materialization + repo-bound SHA validation + typed-risk creation schema (closes review1086 findings 1-5)"},
+    {"sha": "65af2c98c1", "subject": "governance: fail-closed terminal mutation boundary independent of env_type/context (closes review1086 finding 6)"},
+    {"sha": "f89fa2f507", "subject": "governance: append-only pin ledger with tamper-evident event sequence (closes review1086 finding 8)"},
+    {"sha": "76570b62d7", "subject": "governance: read-only git carve-out at terminal boundary + review1086 adversarial regression suite (closes review1086 finding 7)"},
+    {"sha": "5101783abf", "subject": "governance: regenerate candidate manifest from final commit graph (manifest update only)"},
+    {"sha": "885e9ef738", "subject": "fix(kanban): honor task_links.edge_state at dispatch/promotion/graph boundaries (DISPATCH-EDGE-STATE-AWARENESS P0) — first-parent (R2 base) only"},
+    {"sha": "fe3396a1ba", "subject": "feat(kanban): soft-retire + rewire canonical primitives (t_6cadf809 -> t_14dd51ea) — first-parent only"},
+    {"sha": "e660af72f8", "subject": "feat(kanban): add edit_task_fields primitive for bounded generic metadata edit (t_ea121718) — first-parent only"},
+    {"sha": "33867b64c9", "subject": "fix(kanban): include priority in edit_task_fields running-claim guard via shared change detection (B1, t_09dd433e) — first-parent only"},
+    {"sha": "521adae68f", "subject": "kanban: add authenticated human principal binding — first-parent only"},
+    {"sha": "fe2f29138e", "subject": "kanban: record human principal bridge manifest — first-parent only"},
+    {"sha": "e379efbd6b", "subject": "kanban: Human Gate floor guard — conductor succession before 0/0 idle (DOGFOOD-P0 G7-G10) — first-parent only"},
+    {"sha": "a7b7c5c1ad", "subject": "feat: add canonical human session and gate registry — first-parent only"},
+    {"sha": "93ba642b5c", "subject": "feat: add bounded human principal issuer — first-parent only"},
+    {"sha": "dfca6698d7", "subject": "fix: close issuer review findings — first-parent only"},
+    {"sha": "c1e7f664d2", "subject": "test: cover issuer gate flood races — first-parent only"},
+    {"sha": "f62c037650", "subject": "docs(governance): R2.1 manifest regeneration — pin integration candidate identity (t_30ce0520) — R2.1 amendment, docs only"},
+    {"sha": "983c4af814", "subject": "INTEGRATION MERGE: feat(kanban): integrate recovery governance primitives (B1-B6) onto dogfood floor-guard-G11 — merges 5101783abf into c1e7f664d2"}
   ],
 
   "patch_diff_sha256": {
     "code_freeze_commit": "76570b62d74dfaff364faa6bf6b0a3f8a9bf6ad8",
     "code_freeze_diff_sha256": "05ca20ffc051759bf89e487a9b54ede6b612ca2833c1d3a8159c9b6371c0adf4",
-    "note": "sha256 of 'git diff --binary 165d1849e25c7653a4c1879ca8410475eb8a7d52..<code_freeze_commit>' captured when all code/test changes were complete. The single later commit is this manifest document itself (docs/ only, no code); resolve the terminal head via the tag and verify the full-range hash with identity.verification_commands."
+    "code_freeze_diff_note": "sha256 of 'git diff --binary 165d1849..76570b62d7' captured when all code/test changes were complete at remediation tip 5101783abf (one further manifest-only commit was applied after freeze on the remediation branch).",
+    "remediation_subrange_head": "5101783abfd9a582a934904966c2166387c97d01",
+    "remediation_subrange_diff_sha256": "962dda7d47a190857096f979a93da0eaaba2d2d7c7f222fe16e26878c5707cba",
+    "remediation_subrange_diff_note": "sha256 of 'git diff --binary 165d1849..5101783abf' — the full remediation-3 candidate including its final manifest-only commit; resolve with identity.verification_commands",
+    "integration_subrange_head": "983c4af8149a62266f6c4fd2b49f6092fbb2591b",
+    "integration_subrange_diff_sha256": "cad2560e11f464f9cc1bff04efed3707badee8d2238d44a76fe76fafc1a0fdde",
+    "integration_subrange_diff_note": "sha256 of 'git diff --binary 165d1849..983c4af814' — the integration candidate including the floor-guard G7-G10 line and the integration merge; resolve with identity.verification_commands",
+    "diffstat_at_integration": "27 files changed, 5847 insertions(+), 65 deletions(-) over 165d1849..983c4af814 (remediation-only: 9 files, 2117 insertions, 12 deletions over 165d1849..5101783abf)"
   },
 
   "changed_files": [
@@ -51,9 +82,10 @@
     "tests/hermes_cli/test_recovery_governance_primitives.py",
     "tests/hermes_cli/test_review1086_remediation.py",
     "tools/kanban_tools.py",
-    "tools/terminal_tool.py"
+    "tools/terminal_tool.py",
+    "docs/ADR-recovery-governance-integration-R2.1.md"
   ],
-  "diffstat_totals": "+2028/-12 across 9 files measured at code freeze 76570b62d74dfaff364faa6bf6b0a3f8a9bf6ad8 (this manifest document's own later edits excluded); recompute over the tagged head for the full-range figure",
+  "diffstat_totals_at_integration": "+5847/-65 across 27 files over 165d1849..983c4af814 (remediation-only contribution: +2117/-12 across 9 files; floor-guard G7-G10 line adds +3730/-53 across 18 files outside the B1-B6 scope)",
 
   "blocker_closure": {
     "B1_mandatory_candidate_binding": {
@@ -82,13 +114,13 @@
       "tests": ["test_b5_public_schema_expresses_operation_from_to_authority_gate", "test_b5_handler_forwards_typed_risk_fields"]
     },
     "B6_fail_closed_terminal_boundary": {
-      "commits": ["65af2c98c1", "TERMINAL_MANIFEST_COMMIT_BOUND_BY_TAG"],
+      "commits": ["65af2c98c1", "76570b62d7"],
       "mechanism": "structured governed-mutation check runs whenever classify_git_mutation(command) is non-None regardless of env_type; missing HERMES_KANBAN_TASK/RUN_ID denies (worker_context_missing); non-local backends deny (non_local_execution_context); malformed run ids deny; classifier failure assumes worst case; genuinely read-only git subcommands carved out so safe ordinary usage still works, with composition classified by worst member so a read-only prefix cannot launder a mutation",
       "tests": ["test_b6_classifier_catches_semantic_aliases", "test_b6_missing_worker_context_denies_at_boundary"]
     },
     "B7_regenerated_manifest": {
-      "commits": ["TERMINAL_MANIFEST_COMMIT_BOUND_BY_TAG"],
-      "mechanism": "this document: regenerated from the final commit graph at freeze time, including merge_base, full ordered commit list, tag-bound exact HEAD, patch/diff hash, changed files/tests, rollback identity; self-verification via the listed identity.verification_commands",
+      "commits": ["5101783abf", "R2.1-AMENDMENT"],
+      "mechanism": "R2.1 amendment (t_30ce0520) regenerated this document at the integration head 983c4af814 so identity.candidate_head/branch/merge_parents/verification_commands all reflect the actual integration candidate rather than the pre-merge remediation-3 tip. Self-verification via the listed identity.verification_commands.",
       "tests": []
     },
     "B8_append_only_pin_ledger": {
@@ -96,6 +128,21 @@
       "mechanism": "pin_snapshot/retire_snapshot_pin append tamper-evident JSONL events (.pins/<id>.jsonl) with monotonic seq; crash-safe atomic append (fsync + rename from full prior content); retirement explicit and separately recorded; double-retire and retire-of-unknown fail; pinned_snapshot_ids returns None on any malformed line (unknown event, id mismatch, seq gap, bad JSON) and _prune_quick_snapshots skips the whole pass; active pins survive KEEP=1 prune",
       "tests": ["test_b8_ledger_survives_multiple_pin_retire_cycles_and_keep_one_prune", "test_b8_tampered_ledger_fails_closed", "test_b8_retire_of_unknown_or_already_retired_pin_fails"]
     }
+  },
+
+  "b6_non_retroauthorization_evidence": {
+    "review_finding": "REVIEW R2 (t_e1994ef1) Block B6: 'no deny for future t_64d182d4 gate' — code did not prevent a future materialize_human_gate call for the archived historical task t_64d182d4",
+    "invariant_path": "t_64d182d4 is not present in the canonical hermes-chatgpt-mcp board (read 2026-08-28 from /home/ubuntu/.hermes/kanban/boards/hermes-chatgpt-mcp/kanban.db). authority_status(task_id='t_64d182d4', operation='recovery') returns (False, 'task_missing') for a non-existent task. materialize_human_gate(...) raises ValueError('target task does not exist: t_64d182d4') before INSERT. No literal deny-list entry for t_64d182d4 is required because the existing task+SHA binding is the only path to authority.",
+    "readback_method": "Direct exercise of the production recovery_governance module against a fresh sqlite DB (tmp) created via hermes_cli.kanban_db.connect(). The script imports hermes_cli.recovery_governance and hermes_cli.kanban_db and calls authority_status / materialize_human_gate with task_id='t_64d182d4'.",
+    "readback_output": [
+      "OK (a) materialize_human_gate for t_64d182d4 rejected: target task does not exist: t_64d182d4",
+      "OK (b) authority_status(t_64d182d4, recovery): False task_missing",
+      "OK (c) authority_status(real governed task, no gate): False authority_missing"
+    ],
+    "interpretation": "(a) is the primary defense — no INSERT into recovery_authorizations is possible for a non-existent task. (b) shows authority_status distinguishes task_missing (the task id is not in the canonical board) from authority_missing (the task exists, has a governed operation, but lacks a bound gate). Only authority_missing is the path an attacker could exploit for retroauthorization; task_missing is a hard structural no. (c) confirms the legitimate authority_missing path still works for real governed tasks so the distinction is meaningful, not a no-op.",
+    "no_deny_list_required": true,
+    "deny_list_alternative_rejected_because": "A literal deny-list of archived/historical task_ids would be (i) incomplete by construction (any future archived id would need to be enumerated), (ii) race-prone against concurrent archives, and (iii) redundant given the existing task+SHA binding invariant. The existing invariant is closed: authority_status requires a row in tasks with governance_operation in SIDE_EFFECTFUL_OPERATIONS and a non-null authority_gate_id pointing at a recovery_authorizations row whose decision='YES', consumption_state=AUTHORIZED, revoked_at IS NULL, and from/to SHAs match exactly. None of these conditions can be satisfied for t_64d182d4 because the tasks row does not exist.",
+    "t_64d182d4_status": "not retroauthorized today; not retroauthorizable tomorrow without first INSERTing a t_64d182d4 row into tasks (which would be a separate dispatch-only decision subject to its own review)"
   },
 
   "tests": {
@@ -111,6 +158,11 @@
       "command": "HERMES_KANBAN_DB=/tmp/unused python3 -m pytest tests/hermes_cli/test_recovery_governance_primitives.py tests/hermes_cli/test_kanban_db.py tests/hermes_cli/test_kanban_block_kinds.py tests/hermes_cli/test_kanban_blocked_sticky.py tests/hermes_cli/test_kanban_promote.py tests/hermes_cli/test_kanban_cli.py tests/hermes_cli/test_review1086_remediation.py -q",
       "result": "70 passed, 1 skipped"
     },
+    "r2_1_amendement_reverification": {
+      "command": "HERMES_KANBAN_DB=/tmp/unused python3 -m pytest tests/hermes_cli/test_recovery_governance_primitives.py tests/hermes_cli/test_review1086_remediation.py -q",
+      "result": "30 passed",
+      "note": "re-run on integration/recovery-governance-r2 @ 983c4af814 during the R2.1 amendment (this manifest update)"
+    },
     "environmental_failure_classification": {
       "historical_failures": [
         "tests/hermes_cli/test_kanban_reclaim_claim_lock_guard.py",
@@ -125,7 +177,7 @@
   },
 
   "compatibility_and_migration_notes": [
-    "No new schema migration in remediation commits; governance tables/columns (tasks.governance_operation, candidate_from_sha/to_sha, authority_gate_id, explicit_blocked, recovery_authorizations, recovery_side_effects, recovery_mutation_policies) were introduced by the base candidate commits.",
+    "No new schema migration in remediation commits; governance tables/columns (tasks.governance_operation, candidate_from_sha/to_sha, authority_gate_id, explicit_blocked, recovery_authorizations, recovery_side_effects, recovery_mutation_policies) were introduced by the base candidate commits and are installed on first connect() via ensure_governance_schema().",
     "kanban_create public schema gains four OPTIONAL fields (operation, from_sha, to_sha, authority_gate); omitted fields preserve existing behavior for non-side-effectful roots; required list unchanged.",
     "Pin store format moves from mutable .pins/<id>.json to append-only .pins/<id>.jsonl ledgers. Pre-ledger .json pin files are not read by the ledger reader; this is acceptable because the mutable-JSON pin format never shipped beyond this isolated candidate lineage (live main 165d1849 has no pin code at all).",
     "classify_git_mutation now returns None for genuinely read-only git invocations; callers relying on the previous conservative catch-all for read-only commands will see them pass through to the ordinary dangerous-command guard instead of the structured policy boundary.",
@@ -133,14 +185,16 @@
   ],
 
   "rollback_identity": {
-    "branch": "recovery/governance-primitives-remediation-3-t5eb2daf2",
-    "range_to_revert": "165d1849e25c7653a4c1879ca8410475eb8a7d52..recovery-governance-remediation-final-20260825",
-    "procedure": "Isolated branch only: 'git tag -d recovery-governance-remediation-final-20260825 && git branch -D recovery/governance-primitives-remediation-3-t5eb2daf2' discards the candidate; or 'git revert --no-commit <range>' on a fresh branch for an inverse patch. Live main (165d1849) never received these commits; no service restart/deploy is implicated."
+    "branch": "integration/recovery-governance-r2",
+    "range_to_revert": "165d1849e25c7653a4c1879ca8410475eb8a7d52..integration/recovery-governance-r2",
+    "remediation_subrange": "165d1849e25c7653a4c1879ca8410475eb8a7d52..5101783abfd9a582a934904966c2166387c97d01 (B1-B6 + manifest only)",
+    "floor_guard_subrange": "165d1849e25c7653a4c1879ca8410475eb8a7d52..c1e7f664d223cafcdcf44b5837ad14e66ac0fd39 (DOGFOOD-P0 G7-G10 Human Gate floor guard; first-parent of integration merge; preserved across the integration)",
+    "procedure": "Isolated branch only: 'git branch -D integration/recovery-governance-r2' discards the candidate; or 'git revert -m1 983c4af814' on a fresh branch for an inverse patch. Live main (165d1849) never received these commits; no service restart/deploy is implicated."
   },
 
   "safety_attestations": {
     "live_main_mutated": false,
-    "live_main_head_verified": "165d1849e25c7653a4c1879ca8410475eb8a7d52 (porcelain 0 at manifest generation time)",
+    "live_main_head_verified": "165d1849e25c7653a4c1879ca8410475eb8a7d52 (porcelain 0 at R2.1 amendment time)",
     "service_restart_performed": false,
     "deploy_performed": false,
     "oauth_dcr_mutated": false,
@@ -148,12 +202,22 @@
     "protected_board_cards_touched": [],
     "merge_of_t_c7bc15c6_performed": false,
     "accept_or_reparent_performed": false,
-    "canonical_board_fixture_mutation": false
+    "canonical_board_fixture_mutation": false,
+    "kanban_dashboard_state_mutated": false
   },
 
   "known_residuals": [
-    "Independent acceptance generation (t_0e2ebf48) has not run on this remediated head; this manifest grants zero integration/deploy authority.",
+    "Independent acceptance generation (t_0e2ebf48 / successor) has not run on this integrated head; this manifest grants zero integration/deploy authority beyond pushing the integration branch.",
     "Full tests/hermes_cli sweep retains known environmental failures under parallel load, unchanged from baseline classification.",
-    "Runtime callers must install a task-bound MutationPolicy before any governed Git mutation; missing policy fails closed."
-  ]
+    "Runtime callers must install a task-bound MutationPolicy before any governed Git mutation; missing policy fails closed.",
+    "R2.1 amendment pushes integration/recovery-governance-r2 to the configured remote; it does NOT merge into main, does NOT open/close any PR, does NOT trigger any CI run beyond what the remote itself runs on push."
+  ],
+
+  "r2_1_amendment_evidence": {
+    "task": "t_30ce0520",
+    "parent_review": "t_e1994ef1 (REVIEW R2 NEEDS_CHANGES)",
+    "intent": "Finalize manifest identity and remotable candidate per t_e1994ef1 next-card contract and REVIEW R2 finding B5 (manifest candidate_commit mismatch).",
+    "scope": "(1) Regenerate this document so identity.candidate_head/branch reflect the integration merge 983c4af814, not the pre-merge remediation-3 tip. (2) Recompute patch_diff_sha256 over both sub-ranges (remediation-only 165d1849..5101783abf and full integration 165d1849..983c4af814). (3) Add an ADR/provenance note (docs/ADR-recovery-governance-integration-R2.1.md) that pins the candidate identity deterministically. (4) Re-run the focused governance tests (30 expected to pass) plus the B6 readback. (5) Commit, push integration/recovery-governance-r2, verify remote SHA matches.",
+    "out_of_scope": "Live main mutation, service restart, deploy, OAuth/DCR mutation, traffic change, Human Gate decision, gate normalization, accept/reparent of t_c7bc15c6, canonical board fixture mutation."
+  }
 }
