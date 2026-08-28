@@ -297,17 +297,29 @@ def materialize_human_gate(
     payload = json.dumps(provenance, sort_keys=True, separators=(",", ":"))
     from hermes_cli.kanban_db import write_txn
 
+    # Terminal statuses that can never host a new gate. Placing it here as
+    # a narrow, deterministic denial rather than rewriting the broader B1-B5
+    # model keeps the remediation bounded while blocking retroauthorization
+    # for superseded/archived history (B6-R3).
+    _TERMINAL_DENIED_STATUSES: tuple[str, ...] = ("done", "archived")
+
     def work() -> str:
         # Blocker B3 (review1086 finding 3): the gate and its task binding are
         # one atomic unit. The target task must exist; a duplicate gate_id or
         # reused nonce fails instead of being silently swallowed; and the
         # UPDATE must actually bind exactly one row — any failure rolls back
         # BOTH statements so no orphan/partial auth row can survive.
-        exists = conn.execute(
-            "SELECT 1 FROM tasks WHERE id=?", (task_id,)
+        # B6-R3: superseded historical tasks (done/archived) must not be
+        # retroauthorizable — the SELECT is now status-filtered.
+        row = conn.execute(
+            "SELECT status FROM tasks WHERE id=?", (task_id,)
         ).fetchone()
-        if not exists:
+        if row is None:
             raise ValueError(f"target task does not exist: {task_id}")
+        if row["status"] in _TERMINAL_DENIED_STATUSES:
+            raise ValueError(
+                f"target task status is terminal and cannot be retroauthorized: {task_id} [{row['status']}]"
+            )
         conn.execute(
             """INSERT INTO recovery_authorizations(
                 gate_id, decision, scope, task_id, candidate_from_sha,

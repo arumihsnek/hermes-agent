@@ -162,6 +162,47 @@ satisfies each leg of the test:
   and a threat model) — that work belongs to a future
   GOVERNANCE-CHARTER card, not to R2.1.
 
+## R2.3 follow-up (t_4b6b28b4) — reject archived historical tasks from retroauthorization
+
+Kanban: t_4b6b28b4 (RECOVERY-GOVERNANCE-B6-R3)
+Reviewer: t_df66ba6d (REVIEW R2.2 NEEDS_CHANGES)
+Date: 2026-08-28
+Candidate under review: 8efe12c24d
+
+R2.2's manifest claimed "t_64d182d4 is not present in the canonical board"
+as the B6 non-retroauthorization invariant. That claim was false —
+t_64d182d4 exists in the canonical hermes-chatgpt-mcp board with
+status=archived — and `materialize_human_gate` lacked a status filter
+(`SELECT 1 FROM tasks WHERE id=?` with no predicate), so an archived
+historical task could still bind a new gate (reviewer repro attached to
+the human session: `ensure_governance_schema` on the canonical DB, then
+`materialize_human_gate(task_id='t_64d182d4')` returned successfully
+instead of raising).
+
+R2.3 keeps B1–B5 unchanged and adds a narrow, deterministic denial in
+`hermes_cli/recovery_governance.py:materialize_human_gate`:
+
+  row = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+  if row is None: raise ValueError("target task does not exist: ...")
+  if row["status"] in ("done", "archived"):
+      raise ValueError("target task status is terminal and cannot be retroauthorized: <id> [<status>]")
+
+Coverage: `tests/hermes_cli/test_b6_r3_archived_status_filter.py` (5 cases)
+— t_64d182d4 archived denied (the canonical shape), arbitrary done denied,
+active governed task still materializes, nonexistent still fails distinctly,
+and a failed archived attempt does not block later active materializations.
+The filter is inside the same `write_txn` as the INSERT+task binding, so
+no partial auth row can survive and racing an archive is not a bypass.
+
+The manifest's `b6_non_retroauthorization_evidence` section is reconciled
+to canonical DB truth (row exists with status=archived; the prior task-missing
+claim was an error) and now documents the status-filtered invariant and
+readback. R2.3 is bounded to `materialize_human_gate`, the new test file,
+the manifest, and this ADR appendix — no redesign of B1–B5, no live-main
+touch, no deploy/restart/promotion/protected merge, and no branch protection
+changes. Independent acceptance for R2.2 is the next card (t_f2f93df9) and
+follows R2.3.
+
 ## R2.2 follow-up (t_39ed6c63) — break the SHA-amend loop
 
 Kanban: t_39ed6c63 (RECOVERY-GOVERNANCE-INTEGRATION-R2.2)
